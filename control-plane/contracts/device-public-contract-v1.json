@@ -161,6 +161,11 @@
             "type": "number",
             "description": "If provided, returns only the first N lines of the file."
           },
+          "cursor": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Opaque output continuation returned by the previous read_text_file page. Resend the same path and device_id."
+          },
           "device_id": {
             "type": "string",
             "minLength": 1,
@@ -345,6 +350,11 @@
             "maximum": 28000,
             "description": "Optional one-shot execution timeout in milliseconds. Defaults to 28000; use start_process for longer work."
           },
+          "cursor": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Opaque output continuation returned by the previous shell_execute page. Resend the same command, working_directory, and device_id; the command is not replayed."
+          },
           "device_id": {
             "type": "string",
             "minLength": 1,
@@ -430,6 +440,11 @@
             "default": 10000,
             "description": "Foreground wait before yielding RUNNING. Does not kill the process."
           },
+          "cursor": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Opaque output continuation returned by the previous start_process page. Resend the same command, working_directory, and device_id; the process is not restarted."
+          },
           "device_id": {
             "type": "string",
             "minLength": 1,
@@ -478,6 +493,11 @@
             "minimum": 1,
             "maximum": 65536,
             "default": 8192
+          },
+          "cursor": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Opaque output continuation. Cannot be combined with an explicitly supplied offset, including zero."
           }
         },
         "required": [

@@ -21,8 +21,8 @@ const adapter=new GatewayToolAdapter(undefined,{allowedRoots:[root],pathValidato
 const foreign=new GatewayToolAdapter(undefined,{allowedRoots:[root],pathValidator:async v=>v,context:{deviceId:'fixture-device',stateRoot:home}});
 const payload='A'.repeat(100*1024);
 const file=path.join(cwd,'payload.txt');await fs.writeFile(file,payload);
-await fs.writeFile(path.join(cwd,'emit.cjs'),"const fs=require('node:fs');const b=fs.readFileSync(process.argv[2]);setTimeout(()=>process.stdout.write(b),Number(process.argv[3]||0));");
-const command='node emit.cjs payload.txt 0';
+await fs.writeFile(path.join(cwd,'emit.cjs'),"const fs=require('node:fs');const b=fs.readFileSync(process.argv[2]);if(process.argv[4]){let n=0;try{n=Number(fs.readFileSync(process.argv[4],'utf8'))||0}catch{}fs.writeFileSync(process.argv[4],String(n+1))}setTimeout(()=>process.stdout.write(b),Number(process.argv[3]||0));");
+const command='node emit.cjs payload.txt 0 shell-count.txt';
 const textOf=r=>r?.content?.filter(x=>x.type==='text').map(x=>x.text).join('\n')??'';
 const maxSerialized=49152;
 
@@ -34,7 +34,9 @@ async function collect(tool,args,{maxPages=32}={}){
   const meta=response?._meta?.output;
   if(!meta?.partial){assert.equal(meta?.complete??true,true);return pages;}
   assert.equal(typeof meta.next_cursor,'string');
-  response=await adapter.call(tool,{cursor:meta.next_cursor});
+  const follow={...args,cursor:meta.next_cursor};
+  if(tool==='read_process_output') delete follow.offset;
+  response=await adapter.call(tool,follow);
  }
  assert.fail(tool+' continuation did not complete');
 }
@@ -53,9 +55,11 @@ test('output pages stay within envelope and reconstruct read_text_file exactly',
 });
 
 test('shell_execute stdout reconstructs once without hidden truncation',async()=>{
+ await fs.rm(path.join(cwd,'shell-count.txt'),{force:true});
  const pages=await collect('shell_execute',{command,working_directory:cwd,timeout_ms:3000});
  assert(pages.length>1);assert.equal(fieldText(pages,'stdout'),payload);assert.equal(fieldText(pages,'stderr'),'');
  assert.equal(pages.at(-1)._meta.output.complete,true);
+ assert.equal(await fs.readFile(path.join(cwd,'shell-count.txt'),'utf8'),'1','continuation must not replay shell_execute');
 });
 
 test('R14 continuation cursor is single-use and foreign adapter cannot consume it',async()=>{

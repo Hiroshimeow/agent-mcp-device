@@ -29,6 +29,7 @@ export const shellExecuteSchema = {
     command: { type: 'string', description: 'The system instruction to execute in the verified environment.' },
     working_directory: { type: 'string', description: 'The target workspace for execution.' },
     timeout_ms: { type: 'integer', minimum: 1, maximum: 28000, description: 'Optional one-shot execution timeout in milliseconds. Defaults to 28000; use start_process for longer work.' },
+    cursor: { type: 'string', minLength: 1, description: 'Opaque output continuation returned by the previous shell_execute page. Resend the same command, working_directory, and device_id; the command is not replayed.' },
     device_id: { type: 'string', minLength: 1, description: 'Owned online device that will execute this command.' }
   },
   required: ['command', 'working_directory', 'device_id'],
@@ -42,6 +43,7 @@ export const processToolSchemas = {
       command: { type: 'string', minLength: 1, description: 'Command to execute in a retained process session.' },
       working_directory: { type: 'string', description: 'Trusted workspace directory for the process.' },
       timeout_ms: { type: 'integer', minimum: 1, maximum: 30000, default: 10000, description: 'Foreground wait before yielding RUNNING. Does not kill the process.' },
+      cursor: { type: 'string', minLength: 1, description: 'Opaque output continuation returned by the previous start_process page. Resend the same command, working_directory, and device_id; the process is not restarted.' },
       device_id: { type: 'string', minLength: 1, description: 'Owned online device that will start the process. Follow-up calls use session_id only.' }
     },
     required: ['command', 'working_directory', 'device_id'],
@@ -52,7 +54,8 @@ export const processToolSchemas = {
     properties: {
       session_id: { type: 'string', minLength: 1 },
       offset: { type: 'integer', minimum: 0 },
-      length: { type: 'integer', minimum: 1, maximum: 65536, default: 8192 }
+      length: { type: 'integer', minimum: 1, maximum: 65536, default: 8192 },
+      cursor: { type: 'string', minLength: 1, description: 'Opaque output continuation. Cannot be combined with an explicitly supplied offset, including zero.' }
     },
     required: ['session_id'],
     additionalProperties: false
@@ -101,7 +104,8 @@ export const FILESYSTEM_TOOL_DEFINITIONS = [
       properties: {
         path: { type: 'string' },
         tail: { type: 'number', description: 'If provided, returns only the last N lines of the file.' },
-        head: { type: 'number', description: 'If provided, returns only the first N lines of the file.' }
+        head: { type: 'number', description: 'If provided, returns only the first N lines of the file.' },
+        cursor: { type: 'string', minLength: 1, description: 'Opaque output continuation returned by the previous read_text_file page. Resend the same path and device_id.' }
       },
       required: ['path'],
       additionalProperties: false
