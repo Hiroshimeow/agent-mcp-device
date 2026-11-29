@@ -238,10 +238,11 @@ RECOMMENDATION: For large search/replace operations, consider breaking them into
         const remaining = totalLines - previewEnd;
         const statusLine = `[Reading ${previewLineCount} lines from ${previewStart === 0 ? 'start' : `line ${previewStart}`} (total: ${totalLines} lines, ${remaining} remaining)]\n\n`;
 
+        const editLabel = expectedReplacements === 1 ? 'edit' : 'edits';
         return {
             content: [{
                 type: "text",
-                text: `${statusLine}${previewContent}`
+                text: `Successfully applied ${expectedReplacements} ${editLabel} to ${filePath}\n${statusLine}${previewContent}`
             }],
             // structuredContent only travels on widget-initiated calls: it is the
             // widget's save-success signal (assertSuccessfulEditBlockResult) and

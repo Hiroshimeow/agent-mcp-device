@@ -178,37 +178,31 @@ async function testRuntimeInfo() {
 async function testInteractTruncation() {
   console.log('\n📋 Test 6: interact_with_process output truncation...');
   
-  // Start a Python REPL
+  // Start a Node REPL. This tests process interaction/truncation without
+  // depending on an optional system Python installation.
   const startResult = await startProcess({
-    command: process.platform === 'win32' ? 'python -i' : 'python3 -i',
+    command: 'node -i',
     timeout_ms: 3000
   });
   
   const pid = extractPid(startResult);
-  if (!pid) {
-    console.log('⚠️ Test 6 skipped: Could not start Python REPL');
-    return;
-  }
+  assert(pid, 'Should start Node REPL for interaction test');
   
   await wait(500);
   
   // Generate lots of output (more than default 1000 lines)
   const result = await interactWithProcess({
     pid,
-    input: 'for i in range(1500): print(f"line {i}")',
+    input: 'for (let i = 0; i < 1500; i++) console.log("line " + i)',
     timeout_ms: 10000
   });
   
-  if (result.isError) {
-    console.log('⚠️ Test 6 skipped: Python interaction failed');
-    return;
-  }
-  
+  assert(!result.isError, 'Node REPL interaction should succeed');
   const outputText = result.content[0].text;
   
   // Check for truncation warning
   if (outputText.includes('truncated')) {
-    assert(outputText.includes('use read_process_output'), 'Should suggest using read_process_output');
+    assert(/use read_process_output/i.test(outputText), 'Should suggest using read_process_output');
     console.log('✅ Test 6 passed: Output truncation warning works');
   } else {
     // If fileReadLineLimit is set higher than 1500, no truncation expected

@@ -1,4 +1,5 @@
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomUUID, sign } from 'crypto';
+import { execFileSync } from 'child_process';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
@@ -29,6 +30,20 @@ function defaultIdentityPath(): string {
         }
     }
     return resolved;
+}
+
+function hardenIdentityAcl(filePath: string): void {
+    if (process.platform !== 'win32') return;
+    const user = execFileSync('whoami', [], { encoding: 'utf8', windowsHide: true }).trim();
+    if (!user) throw new Error('Unable to determine current Windows identity for gateway ACL');
+    execFileSync('icacls.exe', [
+        filePath,
+        '/inheritance:r',
+        '/grant:r',
+        `${user}:F`,
+        '*S-1-5-18:F',
+        '*S-1-5-32-544:F'
+    ], { stdio: 'ignore', windowsHide: true });
 }
 
 function newDeviceId(): string {
@@ -149,7 +164,8 @@ export class GatewayDeviceIdentity {
         await fs.mkdir(path.dirname(this.identityPath), { recursive: true });
         const temporary = `${this.identityPath}.${process.pid}.${Date.now()}.tmp`;
         await fs.writeFile(temporary, JSON.stringify(value, null, 2), { mode: 0o600 });
+        if (process.platform === 'win32') hardenIdentityAcl(temporary);
         await fs.rename(temporary, this.identityPath);
-        try { await fs.chmod(this.identityPath, 0o600); } catch { /* Windows ACLs are inherited from the user profile. */ }
+        if (process.platform !== 'win32') await fs.chmod(this.identityPath, 0o600);
     }
 }

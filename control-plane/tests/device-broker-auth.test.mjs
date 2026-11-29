@@ -22,7 +22,7 @@ import {
 } from '../scripts/device-secure-transport.mjs';
 import { createDeviceStore } from '../scripts/device-store.mjs';
 
-const innerTlsFixtureDir = path.join('tests', 'fixtures', 'device-inner-tls');
+const innerTlsFixtureDir = path.join('test', 'fixtures', 'device-inner-tls');
 const innerTlsCa = fs.readFileSync(path.join(innerTlsFixtureDir, 'ca-cert.pem'));
 const innerTlsCert = fs.readFileSync(path.join(innerTlsFixtureDir, 'server-cert.pem'));
 const innerTlsKey = fs.readFileSync(path.join(innerTlsFixtureDir, 'server-key.pem'));
