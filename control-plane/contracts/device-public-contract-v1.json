@@ -494,6 +494,14 @@
             "maximum": 65536,
             "default": 8192
           },
+          "stream": {
+            "type": "string",
+            "enum": [
+              "stdout",
+              "stderr"
+            ],
+            "description": "Optional retained stream selector. Omit to preserve legacy merged output."
+          },
           "cursor": {
             "type": "string",
             "minLength": 1,

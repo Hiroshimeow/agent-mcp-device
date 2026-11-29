@@ -56,7 +56,7 @@ export const processToolSchemas = {
       offset: { type: 'integer', description: 'Legacy line offset: 0/omitted incremental, positive absolute, negative tail. Cannot be combined with cursor.' },
       length: { type: 'integer', minimum: 1, maximum: 65536, default: 8192 },
       stream: { type: 'string', enum: ['stdout', 'stderr'], description: 'Optional retained stream selector. Omit to preserve legacy merged output.' },
-      cursor: { type: 'string', minLength: 1, description: 'Opaque output continuation bound to the selected stream. Cannot be combined with an explicitly supplied offset, including zero.' }
+      cursor: { type: 'string', minLength: 1, description: 'Opaque output continuation. Cannot be combined with an explicitly supplied offset, including zero.' }
     },
     required: ['session_id'],
     additionalProperties: false
@@ -145,7 +145,7 @@ export const FILESYSTEM_TOOL_DEFINITIONS = [
 
 const PROCESS_TOOL_DESCRIPTIONS = {
   start_process: 'Start a command with retained bounded output. Short commands may complete immediately; long commands return RUNNING plus sessionId after timeout_ms without being killed.',
-  read_process_output: 'Read a bounded page of retained process output. Optional stdout/stderr selection has independent positions; omitting stream preserves legacy merged output. Completed output remains available for a bounded retention period.',
+  read_process_output: 'Read a bounded page of retained process output using absolute offset/length. Completed output remains available for a bounded retention period.',
   interact_with_process: 'Write raw stdin to a running process session and optionally wait briefly for progress.',
   terminate_process: 'Terminate a caller-owned running process session and its process tree where supported.'
 };
