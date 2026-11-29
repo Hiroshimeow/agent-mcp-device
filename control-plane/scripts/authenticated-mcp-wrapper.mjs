@@ -883,6 +883,14 @@ app.use((req, res, next) => {
 
   const origin = req.headers.origin;
   if (origin) {
+    let allowedOrigin = '';
+    try {
+      allowedOrigin = new URL(requestBaseUrl(req)).origin;
+    } catch {}
+    if (!allowedOrigin || origin !== allowedOrigin) {
+      res.status(403).json({ error: 'invalid_origin', error_description: 'Origin is not allowed for this MCP resource' });
+      return;
+    }
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Vary', 'Origin');
   }
@@ -1040,7 +1048,16 @@ function mcpAuthMiddleware(req, res, next) {
     );
   }
 
-  getOAuthAuthMiddlewareForBaseUrl(requestBaseUrl(req))(req, res, next);
+  const baseUrl = requestBaseUrl(req);
+  getOAuthAuthMiddlewareForBaseUrl(baseUrl)(req, res, () => {
+    const tokenResource = normalizeBaseUrl(req.auth?.resource || '');
+    const expectedResource = normalizeBaseUrl(buildAuthUrls(baseUrl).resourceServerUrl.toString());
+    if (tokenResource && tokenResource !== expectedResource) {
+      res.status(401).json({ error: 'invalid_token', error_description: 'Token is not valid for this MCP resource' });
+      return;
+    }
+    next();
+  });
 }
 
 function modernCallerContext(ctx = {}) {
