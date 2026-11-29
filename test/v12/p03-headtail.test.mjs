@@ -5,8 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 
-const repo=process.env.P03_REPO;
-assert(repo);
+const repo=process.env.P03_REPO || path.resolve(import.meta.dirname,'../..');
 const root=await fs.mkdtemp(path.join(os.tmpdir(),'p03-headtail-'));
 Object.assign(process.env,{HOME:root,USERPROFILE:root,APPDATA:root,LOCALAPPDATA:root,MCP_DEVICE_CONFIG_DIR:path.join(root,'config'),MCP_DEVICE_REMOTE:'true'});
 const imp=rel=>import(pathToFileURL(path.join(repo,rel)).href);
