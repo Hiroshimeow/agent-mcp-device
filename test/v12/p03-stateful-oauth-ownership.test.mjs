@@ -271,4 +271,18 @@ test('R25 stateful OAuth transport stays bound to one authenticated principal', 
     jsonrpc: '2.0', id: 8, method: 'tools/list', params: {}
   }, sessionId);
   assert.equal(closed.status, 400);
+  t.diagnostic(JSON.stringify({
+    principals: ['synthetic-alice', 'synthetic-bob'],
+    initializeA: initialize.status,
+    postA: ownerPost.status,
+    postB: foreignPost.status,
+    getB: foreignGet.status,
+    deleteB: foreignDelete.status,
+    postAAfterForeign: ownerStillValid.status,
+    wrongOrigin: badOrigin.status,
+    wrongResource: wrongIssuer.status,
+    postAAfterDenials: ownerAfterDenials.status,
+    deleteA: ownerDelete.status,
+    postAfterClose: closed.status
+  }));
 });
