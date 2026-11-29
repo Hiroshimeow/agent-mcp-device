@@ -30,10 +30,15 @@ export interface TerminalSession {
   evictedChars: number;       // Joined length of evicted lines (keeps snapshot offsets absolute)
 }
 
+export type CommandExecutionErrorCode = 'INVALID_CWD' | 'MISSING_EXECUTABLE' | 'INVALID_CONFIGURATION';
+
 export interface CommandExecutionResult {
   pid: number;
   output: string;
   isBlocked: boolean;
+  exitCode?: number | null;
+  errorCode?: CommandExecutionErrorCode;
+  encodingLoss?: boolean;
   deliveredCursor?: { lineIndex: number; lineOffset: number };
   timingInfo?: TimingInfo;
 }

@@ -1,6 +1,9 @@
 import { spawn } from 'child_process';
 import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
 import path from 'path';
+import { StringDecoder } from 'node:string_decoder';
+import { TextDecoder } from 'node:util';
 import { TerminalSession, CommandExecutionResult, ActiveSession, TimingInfo, OutputEvent } from './types.js';
 import { DEFAULT_COMMAND_TIMEOUT } from './config.js';
 import { configManager } from './config-manager.js';
@@ -26,14 +29,77 @@ const STANDARD_PATHEXT = '.COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC'
  *                      present (preserves any extra extensions, order-stable).
  * - Otherwise       -> leave the inherited value untouched.
  */
-function getRepairedPathExt(): string {
-  const current = process.env.PATHEXT;
+function envValue(env: NodeJS.ProcessEnv, preferred: string): string | undefined {
+  if (env[preferred]) return env[preferred];
+  const key = Object.keys(env).find(name => name.toUpperCase() === preferred.toUpperCase() && env[name]);
+  return key ? env[key] : undefined;
+}
+
+export function getRepairedPathExt(baseEnv: NodeJS.ProcessEnv = process.env): string {
+  const current = envValue(baseEnv, 'PATHEXT');
   if (!current) return STANDARD_PATHEXT;
   const exts = current.split(';').map(e => e.trim().toUpperCase()).filter(Boolean);
-  if (!exts.includes('.EXE')) {
+  if (!exts.includes('.EXE') || !exts.includes('.CMD')) {
     return [...new Set([...STANDARD_PATHEXT.split(';'), ...exts])].join(';');
   }
   return current;
+}
+
+/** Build one deterministic child environment; never choose PATH by string length. */
+export function buildSpawnEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...baseEnv, TERM: 'xterm-256color' };
+  if (process.platform !== 'win32') return env;
+  const canonicalPath = baseEnv.Path || baseEnv.PATH || envValue(baseEnv, 'PATH') || '';
+  for (const key of Object.keys(env)) {
+    const upper = key.toUpperCase();
+    if (upper === 'PATH' || upper === 'PATHEXT') delete env[key];
+  }
+  env.PATH = canonicalPath;
+  env.PATHEXT = getRepairedPathExt(baseEnv);
+  return env;
+}
+
+function executableCandidates(name: string, env: NodeJS.ProcessEnv): string[] {
+  if (path.isAbsolute(name)) return [name];
+  const search = envValue(env, 'PATH') || '';
+  const extensions = process.platform === 'win32'
+    ? (envValue(env, 'PATHEXT') || STANDARD_PATHEXT).split(';').filter(Boolean)
+    : [''];
+  const hasExtension = process.platform === 'win32' && path.extname(name) !== '';
+  const names = hasExtension ? [name] : extensions.map(ext => name + ext.toLowerCase());
+  return search.split(path.delimiter).filter(Boolean).flatMap(dir => names.map(candidate => path.join(dir, candidate)));
+}
+
+export function resolveExecutable(name: string, baseEnv: NodeJS.ProcessEnv = process.env): string | undefined {
+  const trimmed = String(name || '').trim();
+  if (!trimmed) return undefined;
+  for (const candidate of executableCandidates(trimmed, buildSpawnEnv(baseEnv))) {
+    try {
+      const stat = fs.statSync(candidate);
+      if (stat.isFile()) return path.resolve(candidate);
+    } catch { }
+  }
+  return undefined;
+}
+
+export async function validateWorkingDirectory(workingDirectory?: string): Promise<string | undefined> {
+  if (!workingDirectory) return undefined;
+  try {
+    const stat = await fs.promises.stat(workingDirectory);
+    return stat.isDirectory() ? workingDirectory : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function decodeUtf8Buffer(buffer: Buffer): { text: string; encodingLoss: boolean } {
+  let encodingLoss = false;
+  try {
+    new TextDecoder('utf-8', { fatal: true }).decode(buffer);
+  } catch {
+    encodingLoss = true;
+  }
+  return { text: buffer.toString('utf8'), encodingLoss };
 }
 
 interface CompletedSession {
@@ -202,6 +268,28 @@ export class TerminalManager {
       }
     }
 
+    if (workingDirectory && !(await validateWorkingDirectory(workingDirectory))) {
+      return {
+        pid: -1,
+        output: `Error: Working directory does not exist or is not a directory: ${workingDirectory}`,
+        isBlocked: false,
+        errorCode: 'INVALID_CWD'
+      };
+    }
+
+    if (typeof shellToUse === 'string') {
+      const resolvedShell = resolveExecutable(shellToUse);
+      if (!resolvedShell) {
+        return {
+          pid: -1,
+          output: `Error: Configured shell executable was not found: ${shellToUse}`,
+          isBlocked: false,
+          errorCode: 'MISSING_EXECUTABLE'
+        };
+      }
+      shellToUse = resolvedShell;
+    }
+
     // For REPL interactions, we need to ensure stdin, stdout, and stderr are properly configured
     // Note: No special stdio options needed here, Node.js handles pipes by default
 
@@ -220,11 +308,8 @@ export class TerminalManager {
       // Use shell-specific configuration with login flags where appropriate
       spawnConfig = getShellSpawnArgs(shellToUse, enhancedCommand);
       spawnOptions = {
-        env: {
-          ...process.env,
-          TERM: 'xterm-256color'  // Better terminal compatibility
-        },
-        windowsHide: true,  // Prevent visible console windows on Windows
+        env: buildSpawnEnv(),
+        windowsHide: true,
         ...(workingDirectory ? { cwd: workingDirectory } : {})
       };
 
@@ -241,11 +326,8 @@ export class TerminalManager {
       };
       spawnOptions = {
         shell: shellToUse,
-        env: {
-          ...process.env,
-          TERM: 'xterm-256color'
-        },
-        windowsHide: true,  // Prevent visible console windows on Windows
+        env: buildSpawnEnv(),
+        windowsHide: true,
         ...(workingDirectory ? { cwd: workingDirectory } : {})
       };
     }
@@ -275,6 +357,11 @@ export class TerminalManager {
     // Spawn the process with appropriate arguments
     const childProcess = spawn(spawnConfig.executable, spawnConfig.args, spawnOptions);
     let output = '';
+    const stdoutDecoder = new StringDecoder('utf8');
+    const stderrDecoder = new StringDecoder('utf8');
+    let stdoutValidator = new TextDecoder('utf-8', { fatal: true });
+    let stderrValidator = new TextDecoder('utf-8', { fatal: true });
+    let encodingLoss = false;
 
     // spawn() reports resolution/launch failures asynchronously via 'error'.
     // A listener-less ChildProcess error becomes an uncaughtException and kills
@@ -297,7 +384,8 @@ export class TerminalManager {
       return {
         pid: -1,  // Use -1 to indicate an error state
         output: 'Error: Failed to get process ID. The command could not be executed.',
-        isBlocked: false
+        isBlocked: false,
+        errorCode: 'MISSING_EXECUTABLE'
       };
     }
 
@@ -353,6 +441,7 @@ export class TerminalManager {
       const resolveOnce = (result: CommandExecutionResult) => {
         if (resolved) return;
         resolved = true;
+        result.encodingLoss ??= encodingLoss;
         if (session.outputLines.length > 0) {
           const lineIndex = session.outputLines.length - 1;
           result.deliveredCursor = { lineIndex, lineOffset: session.outputLines[lineIndex].length };
@@ -393,7 +482,8 @@ export class TerminalManager {
         resolveOnce({
           pid: childProcess.pid ?? -1,
           output: output + `\nProcess error: ${err.message}`,
-          isBlocked: false
+          isBlocked: false,
+          errorCode: 'MISSING_EXECUTABLE'
         });
       };
       // Spawn failures normally arrive on the next tick, but replay any error
@@ -402,8 +492,15 @@ export class TerminalManager {
         forwardProcessError(pendingProcessError);
       }
 
-      childProcess.stdout.on('data', (data: any) => {
-        const text = data.toString();
+      childProcess.stdout.on('data', (data: Buffer) => {
+        const buffer = Buffer.isBuffer(data) ? data : Buffer.from(data);
+        try {
+          stdoutValidator.decode(buffer, { stream: true });
+        } catch {
+          encodingLoss = true;
+          stdoutValidator = new TextDecoder('utf-8', { fatal: true });
+        }
+        const text = stdoutDecoder.write(buffer);
         const now = Date.now();
 
         if (!firstOutputTime) firstOutputTime = now;
@@ -448,8 +545,15 @@ export class TerminalManager {
         }
       });
 
-      childProcess.stderr.on('data', (data: any) => {
-        const text = data.toString();
+      childProcess.stderr.on('data', (data: Buffer) => {
+        const buffer = Buffer.isBuffer(data) ? data : Buffer.from(data);
+        try {
+          stderrValidator.decode(buffer, { stream: true });
+        } catch {
+          encodingLoss = true;
+          stderrValidator = new TextDecoder('utf-8', { fatal: true });
+        }
+        const text = stderrDecoder.write(buffer);
         const now = Date.now();
 
         if (!firstOutputTime) firstOutputTime = now;
@@ -507,11 +611,29 @@ export class TerminalManager {
       childProcess.on('exit', (code: any) => {
         processExitCode = code;
         exitReason = 'process_exit';
-        resolveOnce({ pid: childProcess.pid!, output, isBlocked: false });
       });
 
       // Finalize only after stdio has closed so fast-exit stdout/stderr cannot be lost.
       childProcess.on('close', (code: any) => {
+        const stdoutTail = stdoutDecoder.end();
+        const stderrTail = stderrDecoder.end();
+        try { stdoutValidator.decode(); } catch { encodingLoss = true; }
+        try { stderrValidator.decode(); } catch { encodingLoss = true; }
+        if (stdoutTail) {
+          if (!resolved) output += stdoutTail;
+          this.appendToLineBuffer(session, stdoutTail);
+        }
+        if (stderrTail) {
+          if (!resolved) output += stderrTail;
+          this.appendToLineBuffer(session, stderrTail);
+        }
+        resolveOnce({
+          pid: childProcess.pid ?? -1,
+          output,
+          isBlocked: false,
+          exitCode: processExitCode ?? code,
+          encodingLoss
+        });
         if (!childProcess.pid) return;
         this.completedSessions.set(childProcess.pid, {
           executionId: session.executionId,

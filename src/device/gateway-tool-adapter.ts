@@ -1,4 +1,4 @@
-import { exec, execFile } from 'child_process';
+import { execFile } from 'child_process';
 import fs from 'fs/promises';
 import { promisify } from 'util';
 import path from 'path';
@@ -14,8 +14,8 @@ import { executePublicGateway } from '../context/gateway.js';
 import { isFeatureAuthorized } from '../context/authorization.js';
 import { CONTEXT_TOOL_NAMES } from '../context/tool-contract.js';
 import { callDeviceContext, type DeviceContextOptions } from '../context/device-adapter.js';
+import { buildSpawnEnv, decodeUtf8Buffer, resolveExecutable, validateWorkingDirectory } from '../terminal-manager.js';
 
-const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
 const MAX_REMOTE_IMAGE_SOURCE_BYTES = 32 * 1024 * 1024;
 const MAX_REMOTE_IMAGE_PREVIEW_BYTES = 32 * 1024;
@@ -97,44 +97,94 @@ async function runShell(args: any): Promise<any> {
     if (!command.trim()) throw new Error('command is required');
     const cwd = String(args.working_directory || process.cwd());
     const timeoutMs = Math.max(1000, Math.min(10 * 60 * 1000, Number(args.timeout_ms || 30000)));
-    const shell = process.env.SHELL || (process.platform === 'win32' ? process.env.COMSPEC || 'cmd.exe' : '/bin/sh');
-    const shellName = path.basename(shell).toLowerCase();
 
-    try {
-        const options = {
-            cwd,
-            timeout: timeoutMs,
-            windowsHide: true,
-            maxBuffer: 1024 * 1024,
-            encoding: 'utf8' as BufferEncoding
-        };
-        const result = shellName === 'powershell' || shellName === 'powershell.exe' || shellName === 'pwsh' || shellName === 'pwsh.exe'
-            ? await execFileAsync(shell!, ['-NoProfile', '-NonInteractive', '-Command', command], options)
-            : await execAsync(command, { ...options, shell });
-        const { stdout, stderr } = result;
+    if (!(await validateWorkingDirectory(cwd))) {
         return {
             workingDirectoryResolved: cwd,
-            exitCode: 0,
-            stdout,
-            stderr,
+            exitCode: 1,
+            errorCode: 'INVALID_CWD',
+            stdout: '',
+            stderr: `Working directory does not exist or is not a directory: ${cwd}`,
             timedOut: false,
             stdoutTruncated: false,
             stderrTruncated: false,
             stdoutSpillPath: null,
-            stderrSpillPath: null
+            stderrSpillPath: null,
+            stdoutEncodingLoss: false,
+            stderrEncodingLoss: false
         };
-    } catch (error: any) {
-        const timedOut = error?.killed === true && error?.signal;
+    }
+
+    const config = await configManager.getConfig();
+    const configuredShell = String(args.shell || config.defaultShell || '').trim();
+    const requestedShell = configuredShell || (process.platform === 'win32' ? process.env.COMSPEC || 'cmd.exe' : process.env.SHELL || '/bin/sh');
+    const shell = resolveExecutable(requestedShell);
+    if (!shell) {
         return {
             workingDirectoryResolved: cwd,
+            exitCode: 1,
+            errorCode: 'MISSING_EXECUTABLE',
+            stdout: '',
+            stderr: `Configured shell executable was not found: ${requestedShell}`,
+            timedOut: false,
+            stdoutTruncated: false,
+            stderrTruncated: false,
+            stdoutSpillPath: null,
+            stderrSpillPath: null,
+            stdoutEncodingLoss: false,
+            stderrEncodingLoss: false
+        };
+    }
+    const shellName = path.basename(shell).toLowerCase();
+    const options = {
+        cwd,
+        timeout: timeoutMs,
+        windowsHide: true,
+        maxBuffer: 1024 * 1024,
+        encoding: 'buffer' as const,
+        env: buildSpawnEnv()
+    };
+    const decode = (value: any) => decodeUtf8Buffer(Buffer.isBuffer(value) ? value : Buffer.from(value || ''));
+
+    try {
+        const result = shellName === 'powershell' || shellName === 'powershell.exe' || shellName === 'pwsh' || shellName === 'pwsh.exe'
+            ? await execFileAsync(shell, ['-NoProfile', '-NonInteractive', '-Command', command], options)
+            : shellName === 'cmd' || shellName === 'cmd.exe'
+                ? await execFileAsync(shell, ['/d', '/s', '/c', command], { ...options, windowsVerbatimArguments: true })
+                : await execFileAsync(shell, ['-lc', command], options);
+        const stdoutDecoded = decode(result.stdout);
+        const stderrDecoded = decode(result.stderr);
+        return {
+            workingDirectoryResolved: cwd,
+            shellResolved: shell,
+            exitCode: 0,
+            stdout: stdoutDecoded.text,
+            stderr: stderrDecoded.text,
+            timedOut: false,
+            stdoutTruncated: false,
+            stderrTruncated: false,
+            stdoutSpillPath: null,
+            stderrSpillPath: null,
+            stdoutEncodingLoss: stdoutDecoded.encodingLoss,
+            stderrEncodingLoss: stderrDecoded.encodingLoss
+        };
+    } catch (error: any) {
+        const timedOut = error?.killed === true && Boolean(error?.signal);
+        const stdoutDecoded = decode(error?.stdout);
+        const stderrDecoded = decode(error?.stderr);
+        return {
+            workingDirectoryResolved: cwd,
+            shellResolved: shell,
             exitCode: timedOut ? 124 : Number.isInteger(error?.code) ? error.code : 1,
-            stdout: String(error?.stdout || ''),
-            stderr: String(error?.stderr || error?.message || ''),
+            stdout: stdoutDecoded.text,
+            stderr: stderrDecoded.text || String(error?.message || ''),
             timedOut: Boolean(timedOut),
             stdoutTruncated: false,
             stderrTruncated: false,
             stdoutSpillPath: null,
-            stderrSpillPath: null
+            stderrSpillPath: null,
+            stdoutEncodingLoss: stdoutDecoded.encodingLoss,
+            stderrEncodingLoss: stderrDecoded.encodingLoss
         };
     }
 }
