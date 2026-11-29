@@ -1,4 +1,5 @@
 import { execFile } from 'child_process';
+import { randomUUID } from 'node:crypto';
 import fs from 'fs/promises';
 import { promisify } from 'util';
 import path from 'path';
@@ -15,6 +16,7 @@ import { isFeatureAuthorized } from '../context/authorization.js';
 import { CONTEXT_TOOL_NAMES } from '../context/tool-contract.js';
 import { callDeviceContext, type DeviceContextOptions } from '../context/device-adapter.js';
 import { buildSpawnEnv, decodeUtf8Buffer, resolveExecutable, validateWorkingDirectory } from '../terminal-manager.js';
+import { OutputContinuationStore } from '../utils/output-budget.js';
 
 const execFileAsync = promisify(execFile);
 const MAX_REMOTE_IMAGE_SOURCE_BYTES = 32 * 1024 * 1024;
@@ -195,12 +197,15 @@ export class GatewayToolAdapter {
     private canonicalRoots?: Promise<string[]>;
     private readonly observer?: CanonicalObserver;
     private readonly context?: DeviceContextOptions;
+    private readonly outputContinuation = new OutputContinuationStore();
+    private readonly outputBinding: string;
 
     constructor(_unusedEngine?: any, options: GatewayToolAdapterOptions = {}) {
         this.observer = options.observer;
         this.context = options.context;
         this.allowedRoots = options.allowedRoots ?? configuredGatewayRoots();
         this.pathValidator = options.pathValidator ?? validatePath;
+        this.outputBinding = `${options.context?.deviceId ?? 'unbound-device'}:${randomUUID()}`;
     }
 
     private parseSessionPid(sessionId: unknown, tool: string): number {
@@ -304,8 +309,31 @@ export class GatewayToolAdapter {
                 ? callDeviceContext(tool, args, this.context, requested => this.guardPath(requested))
                 : Promise.resolve({ ok: false, error: { code: 'DEVICE_UNSUPPORTED' } }));
         }
+
+        const continuationTools = new Set(['read_text_file', 'shell_execute', 'start_process', 'read_process_output']);
+        const hasCursor = Object.prototype.hasOwnProperty.call(args, 'cursor');
+        if (hasCursor && tool === 'read_process_output' && Object.prototype.hasOwnProperty.call(args, 'offset')) {
+            throw Object.assign(new Error('cursor cannot be combined with explicit offset, including offset=0'), {
+                code: 'OUTPUT_CURSOR_CONFLICT',
+            });
+        }
+
         // Outermost public boundary: nested file/edit dispatches do not record again.
-        return observePublicInvocation({ tool, args }, () => this.executeCall(tool, args), this.observer);
+        return observePublicInvocation({ tool, args }, async () => {
+            if (hasCursor) {
+                if (!continuationTools.has(tool)) {
+                    throw Object.assign(new Error(`Output continuation is not supported for ${tool}`), {
+                        code: 'OUTPUT_CURSOR_UNSUPPORTED',
+                    });
+                }
+                return this.outputContinuation.continue(tool, String(args.cursor), this.outputBinding);
+            }
+
+            const result = await this.executeCall(tool, args);
+            return continuationTools.has(tool)
+                ? this.outputContinuation.bound(tool, result, this.outputBinding)
+                : result;
+        }, this.observer);
     }
 
     private async executeCall(tool: string, args: any): Promise<any> {

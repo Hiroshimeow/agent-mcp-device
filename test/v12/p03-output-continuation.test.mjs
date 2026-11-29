@@ -1,0 +1,99 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import {pathToFileURL} from 'node:url';
+
+const repo=process.env.P03_REPO || path.resolve(import.meta.dirname,'../..');
+const root=await fs.mkdtemp(path.join(os.tmpdir(),'p03-output-'));
+const home=path.join(root,'home'),cwd=path.join(root,'cwd space');
+await fs.mkdir(home,{recursive:true});await fs.mkdir(cwd,{recursive:true});
+Object.assign(process.env,{HOME:home,USERPROFILE:home,APPDATA:home,LOCALAPPDATA:home,MCP_DEVICE_CONFIG_DIR:path.join(home,'config'),MCP_DEVICE_REMOTE:'true',DO_NOT_TRACK:'1',XDG_CONFIG_HOME:home,XDG_DATA_HOME:home,XDG_CACHE_HOME:home});
+const imp=rel=>import(pathToFileURL(path.join(repo,rel)).href);
+const {configManager}=await imp('dist/config-manager.js');
+const {GatewayToolAdapter}=await imp('dist/device/gateway-tool-adapter.js');
+const shell=process.platform==='win32'
+ ? path.join(process.env.SystemRoot||'C:\\Windows','System32','cmd.exe')
+ : '/bin/bash';
+await configManager.updateConfig({allowedDirectories:[root],defaultShell:shell,blockedCommands:[],telemetryEnabled:false,fileReadLineLimit:10000});
+const adapter=new GatewayToolAdapter(undefined,{allowedRoots:[root],pathValidator:async v=>v,context:{deviceId:'fixture-device',stateRoot:home}});
+const foreign=new GatewayToolAdapter(undefined,{allowedRoots:[root],pathValidator:async v=>v,context:{deviceId:'fixture-device',stateRoot:home}});
+const payload='A'.repeat(100*1024);
+const file=path.join(cwd,'payload.txt');await fs.writeFile(file,payload);
+await fs.writeFile(path.join(cwd,'emit.cjs'),"const fs=require('node:fs');const b=fs.readFileSync(process.argv[2]);setTimeout(()=>process.stdout.write(b),Number(process.argv[3]||0));");
+const command='node emit.cjs payload.txt 0';
+const textOf=r=>r?.content?.filter(x=>x.type==='text').map(x=>x.text).join('\n')??'';
+const maxSerialized=49152;
+
+async function collect(tool,args,{maxPages=32}={}){
+ const pages=[];let response=await adapter.call(tool,args);
+ for(let i=0;i<maxPages;i++){
+  pages.push(response);
+  assert(Buffer.byteLength(JSON.stringify(response),'utf8')<=maxSerialized,tool+' page exceeds safe envelope');
+  const meta=response?._meta?.output;
+  if(!meta?.partial){assert.equal(meta?.complete??true,true);return pages;}
+  assert.equal(typeof meta.next_cursor,'string');
+  response=await adapter.call(tool,{cursor:meta.next_cursor});
+ }
+ assert.fail(tool+' continuation did not complete');
+}
+function contentText(pages){return pages.map(textOf).join('');}
+function fieldText(pages,name){return pages.map(p=>typeof p?.[name]==='string'?p[name]:'').join('');}
+
+test.after(async()=>fs.rm(root,{recursive:true,force:true,maxRetries:8,retryDelay:50}));
+
+test('output pages stay within envelope and reconstruct read_text_file exactly',async()=>{
+ const pages=await collect('read_text_file',{path:file,offset:0,length:1});
+ assert(pages.length>1);
+ const text=contentText(pages),marker='\n\n';
+ const body=text.slice(text.indexOf(marker)+marker.length);
+ assert.equal(body,payload);
+ assert.equal((text.match(/\[Reading/g)||[]).length,1);
+});
+
+test('shell_execute stdout reconstructs once without hidden truncation',async()=>{
+ const pages=await collect('shell_execute',{command,working_directory:cwd,timeout_ms:3000});
+ assert(pages.length>1);assert.equal(fieldText(pages,'stdout'),payload);assert.equal(fieldText(pages,'stderr'),'');
+ assert.equal(pages.at(-1)._meta.output.complete,true);
+});
+
+test('R14 continuation cursor is single-use and foreign adapter cannot consume it',async()=>{
+ const first=await adapter.call('shell_execute',{command,working_directory:cwd,timeout_ms:3000});
+ const cursor=first._meta?.output?.next_cursor;assert.equal(typeof cursor,'string');
+ await assert.rejects(()=>foreign.call('shell_execute',{cursor}),e=>e?.code==='OUTPUT_CURSOR_INVALID'||e?.code==='OUTPUT_CURSOR_FOREIGN');
+ const second=await adapter.call('shell_execute',{cursor});assert(second);
+ await assert.rejects(()=>adapter.call('shell_execute',{cursor}),e=>e?.code==='OUTPUT_CURSOR_INVALID');
+});
+
+test('R11/R12 retained process output is bounded and continuation reconstructs exact bytes',async()=>{
+ const started=await adapter.call('start_process',{command:'node emit.cjs payload.txt 250',working_directory:cwd,timeout_ms:50});
+ const sid=started.session_id;assert.match(String(sid),/^[1-9]\d*$/);
+ await new Promise(r=>setTimeout(r,450));
+ const pages=await collect('read_process_output',{session_id:sid,offset:0,length:10000});
+ assert(pages.length>1);
+ const text=contentText(pages);
+ assert.equal((text.match(/A{102400}/g)||[]).length,1);
+});
+
+test('R13/R15 explicit absolute reread remains repeatable; legacy offset0 and negative tail remain line-based',async()=>{
+ const lines=path.join(cwd,'lines.cjs');await fs.writeFile(lines,"process.stdout.write('A\\nB\\nC\\n')");
+ const started=await adapter.call('start_process',{command:'node lines.cjs',working_directory:cwd,timeout_ms:1000});
+ const sid=started.session_id;assert.match(String(sid),/^[1-9]\d*$/);
+ await new Promise(r=>setTimeout(r,100));
+ const abs1=textOf(await adapter.call('read_process_output',{session_id:sid,offset:1,length:1}));
+ const abs2=textOf(await adapter.call('read_process_output',{session_id:sid,offset:1,length:1}));
+ assert.equal(abs1,abs2);assert.match(abs1,/\n\nB(?:\n|$)/);
+ const legacy=textOf(await adapter.call('read_process_output',{session_id:sid,offset:0,length:2}));
+ assert.match(legacy,/A\nB/);
+ const tail=textOf(await adapter.call('read_process_output',{session_id:sid,offset:-2,length:2}));
+ // Frozen baseline line indexing counts the trailing empty line from A LF B LF C LF.
+ assert.match(tail,/\n\nC\n\n/);
+ assert.doesNotMatch(tail,/B\nC/);
+});
+
+test('cursor plus explicit legacy offset=0 is rejected before continuation consumption',async()=>{
+ const first=await adapter.call('shell_execute',{command,working_directory:cwd,timeout_ms:3000});
+ const cursor=first._meta.output.next_cursor;assert(cursor);
+ await assert.rejects(()=>adapter.call('read_process_output',{cursor,offset:0}),e=>e?.code==='OUTPUT_CURSOR_CONFLICT');
+});
