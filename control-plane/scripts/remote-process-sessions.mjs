@@ -14,13 +14,17 @@ export function createRemoteProcessSessionRegistry(options = {}) {
     }
   }
 
-  function register({ ownerKey, deviceId, connectionEpoch, executionRuntimeGeneration, remoteSessionId }) {
+  function register({ ownerKey, deviceId, connectionEpoch, executionRuntimeGeneration, processRuntimeGeneration, executionId, remoteSessionId }) {
     sweep();
     if (connectionEpoch === undefined || connectionEpoch === null || String(connectionEpoch).trim() === '') {
       throw new Error('Process session requires a connection epoch.');
     }
     const runtimeGeneration = String(executionRuntimeGeneration || '').trim();
     if (!runtimeGeneration) throw new Error('Process session requires an execution runtime generation.');
+    const processGeneration = String(processRuntimeGeneration || '').trim();
+    if (!processGeneration) throw new Error('Process session requires a process runtime generation.');
+    const processExecutionId = String(executionId || '').trim();
+    if (!processExecutionId) throw new Error('Process session requires an execution identity.');
     const sessionId = `remote-${randomUUID()}`;
     const createdAt = now();
     sessions.set(sessionId, {
@@ -28,6 +32,8 @@ export function createRemoteProcessSessionRegistry(options = {}) {
       deviceId: String(deviceId),
       connectionEpoch,
       executionRuntimeGeneration: runtimeGeneration,
+      processRuntimeGeneration: processGeneration,
+      executionId: processExecutionId,
       remoteSessionId: String(remoteSessionId),
       createdAt,
       lastUsedAt: createdAt

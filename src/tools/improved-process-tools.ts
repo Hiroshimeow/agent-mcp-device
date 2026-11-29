@@ -661,14 +661,24 @@ export async function forceTerminate(args: unknown): Promise<ServerResult> {
     };
   }
 
-  const success = terminalManager.forceTerminate(pid);
+  const identity = terminalManager.processIdentity(pid);
+  const outcome = terminalManager.terminateOwnedTree(pid);
   return {
     content: [{
       type: "text",
-      text: success
-        ? `Successfully initiated termination of session ${pid}`
-        : `No active session found for PID ${pid}`
+      text: outcome.initiated
+        ? `Successfully initiated owned process-tree termination for session ${pid} via ${outcome.method}. Reparented descendants outside the owned tree cannot be proven or terminated.`
+        : `Process-tree termination was not initiated for session ${pid}: ${outcome.error || 'unknown failure'}`
     }],
+    structuredContent: {
+      ok: outcome.initiated,
+      session_pid: pid,
+      tree_supported: outcome.treeSupported,
+      method: outcome.method,
+      reparented_descendants_supported: outcome.reparentedDescendantsSupported,
+      error: outcome.error ?? null
+    },
+    _meta: { process: identity }
   };
 }
 

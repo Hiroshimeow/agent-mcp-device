@@ -486,7 +486,7 @@
           },
           "offset": {
             "type": "integer",
-            "minimum": 0
+            "description": "Legacy line offset: 0/omitted incremental, positive absolute, negative tail. Cannot be combined with cursor."
           },
           "length": {
             "type": "integer",

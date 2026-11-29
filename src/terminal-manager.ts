@@ -1,4 +1,4 @@
-import { spawn } from 'child_process';
+import { spawn, spawnSync } from 'child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'path';
@@ -310,6 +310,7 @@ export class TerminalManager {
       spawnOptions = {
         env: buildSpawnEnv(),
         windowsHide: true,
+        detached: process.platform !== 'win32',
         ...(workingDirectory ? { cwd: workingDirectory } : {})
       };
 
@@ -328,6 +329,7 @@ export class TerminalManager {
         shell: shellToUse,
         env: buildSpawnEnv(),
         windowsHide: true,
+        detached: process.platform !== 'win32',
         ...(workingDirectory ? { cwd: workingDirectory } : {})
       };
     }
@@ -976,26 +978,92 @@ export class TerminalManager {
     return this.sessions.get(pid);
   }
 
-  forceTerminate(pid: number): boolean {
+  terminateOwnedTree(pid: number): {
+    initiated: boolean;
+    treeSupported: boolean;
+    method: 'windows-taskkill-tree' | 'posix-process-group' | 'none';
+    reparentedDescendantsSupported: boolean;
+    error?: string;
+  } {
     const session = this.sessions.get(pid);
     if (!session) {
-      return false;
+      return {
+        initiated: false,
+        treeSupported: true,
+        method: 'none',
+        reparentedDescendantsSupported: false,
+        error: 'No active owned session found'
+      };
     }
 
     try {
-        session.process.kill('SIGINT');
-        setTimeout(() => {
-          if (this.sessions.has(pid)) {
-            session.process.kill('SIGKILL');
-          }
-        }, 1000);
-        return true;
-      } catch (error) {
-        // Convert error to string, handling both Error objects and other types
-        const errorMessage = error instanceof Error ? error.message : String(error);
-        capture('server_request_error', {error: errorMessage, message: `Failed to terminate process ${pid}:`});
-        return false;
+      if (process.platform === 'win32') {
+        const taskkill = path.join(
+          process.env.SystemRoot ?? process.env.SYSTEMROOT ?? 'C:\\Windows',
+          'System32',
+          'taskkill.exe'
+        );
+        const outcome = spawnSync(taskkill, ['/PID', String(pid), '/T', '/F'], {
+          windowsHide: true,
+          stdio: 'ignore'
+        });
+        if (outcome.error || outcome.status !== 0) {
+          const message = outcome.error?.message || `taskkill exited with status ${outcome.status}`;
+          capture('server_request_error', { error: message, message: `Failed to terminate owned process tree ${pid}` });
+          return {
+            initiated: false,
+            treeSupported: true,
+            method: 'windows-taskkill-tree',
+            reparentedDescendantsSupported: false,
+            error: message
+          };
+        }
+        return {
+          initiated: true,
+          treeSupported: true,
+          method: 'windows-taskkill-tree',
+          reparentedDescendantsSupported: false
+        };
       }
+
+      // Every process-tool shell is spawned detached on POSIX, so its PID is
+      // also the process-group ID. Kill only that owned group; unrelated
+      // processes remain outside it. Reparented descendants that deliberately
+      // leave the group cannot be proven owned and are reported unsupported.
+      process.kill(-pid, 'SIGTERM');
+      setTimeout(() => {
+        try {
+          process.kill(-pid, 'SIGKILL');
+        } catch (error: any) {
+          if (error?.code !== 'ESRCH') {
+            capture('server_request_error', {
+              error: error instanceof Error ? error.message : String(error),
+              message: `Failed to force-kill owned process group ${pid}`
+            });
+          }
+        }
+      }, 250);
+      return {
+        initiated: true,
+        treeSupported: true,
+        method: 'posix-process-group',
+        reparentedDescendantsSupported: false
+      };
+    } catch (error) {
+      const errorMessage = error instanceof Error ? error.message : String(error);
+      capture('server_request_error', { error: errorMessage, message: `Failed to terminate owned process tree ${pid}` });
+      return {
+        initiated: false,
+        treeSupported: true,
+        method: process.platform === 'win32' ? 'windows-taskkill-tree' : 'posix-process-group',
+        reparentedDescendantsSupported: false,
+        error: errorMessage
+      };
+    }
+  }
+
+  forceTerminate(pid: number): boolean {
+    return this.terminateOwnedTree(pid).initiated;
   }
 
   listActiveSessions(): ActiveSession[] {

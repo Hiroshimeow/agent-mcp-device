@@ -519,18 +519,31 @@ async function routeToolCall(request, context = {}) {
       });
       const remote = dispatch.result;
       const remoteSessionId = remote?.sessionId ?? remote?.session_id;
+      const processIdentity = remote?._meta?.process;
       if (!remoteSessionId) throw new Error('Remote start_process did not return a session identifier.');
+      if (!processIdentity?.execution_id || !processIdentity?.runtime_generation) {
+        const error = new Error('Remote start_process did not return a bound process identity.');
+        error.code = 'PROCESS_SESSION_IDENTITY_REQUIRED';
+        throw error;
+      }
       const sessionId = remoteProcessSessions.register({
         ownerKey,
         deviceId: dispatch.dispatchContext.deviceId,
         connectionEpoch: dispatch.dispatchContext.connectionEpoch,
         executionRuntimeGeneration: dispatch.dispatchContext.executionRuntimeGeneration,
+        processRuntimeGeneration: processIdentity.runtime_generation,
+        executionId: processIdentity.execution_id,
         remoteSessionId
       });
       return structuredToolText({ ...remote, sessionId, session_id: sessionId }, { includeStructured: true });
     }
     const remoteSession = remoteProcessSessions.resolve({ sessionId: args.session_id, ownerKey });
-    const remoteArgs = { ...args, session_id: remoteSession.remoteSessionId };
+    const remoteArgs = {
+      ...args,
+      session_id: remoteSession.remoteSessionId,
+      expected_execution_id: remoteSession.executionId,
+      expected_process_runtime_generation: remoteSession.processRuntimeGeneration
+    };
     const remoteTimeoutMs = toolName === 'read_process_output'
       ? 12000
       : Math.min(Number(args.timeout_ms || 10000) + 2000, 30000);

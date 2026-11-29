@@ -494,6 +494,7 @@ test('one server on 8104 preserves account/OAuth/pairing and dispatches through 
     const started = await rpc(aliceTokens.access_token, 'tools/call', { name: 'start_process', arguments: { device_id: remoteB.record.deviceId, working_directory: remoteB.workspace, command: 'echo REMOTE_SESSION_ACCEPTANCE', timeout_ms: 1000 } });
     assert.ok(started.result?.structuredContent?.session_id, JSON.stringify(started));
     const sessionId = started.result.structuredContent.session_id;
+    assert.equal(started.result.structuredContent.sessionId, sessionId, 'R34 legacy process session aliases must name the same owned handle');
     const beforeEpoch = runtime.broker.listDevices({ accountId: alice.accountId }).find(device => device.deviceId === remoteB.record.deviceId).connectionEpoch;
     await remoteB.request('connect');
     const afterEpoch = runtime.broker.listDevices({ accountId: alice.accountId }).find(device => device.deviceId === remoteB.record.deviceId).connectionEpoch;

@@ -53,7 +53,7 @@ export const processToolSchemas = {
     type: 'object',
     properties: {
       session_id: { type: 'string', minLength: 1 },
-      offset: { type: 'integer', minimum: 0 },
+      offset: { type: 'integer', description: 'Legacy line offset: 0/omitted incremental, positive absolute, negative tail. Cannot be combined with cursor.' },
       length: { type: 'integer', minimum: 1, maximum: 65536, default: 8192 },
       cursor: { type: 'string', minLength: 1, description: 'Opaque output continuation. Cannot be combined with an explicitly supplied offset, including zero.' }
     },

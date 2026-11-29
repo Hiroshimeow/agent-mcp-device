@@ -15,7 +15,7 @@ import { executePublicGateway } from '../context/gateway.js';
 import { isFeatureAuthorized } from '../context/authorization.js';
 import { CONTEXT_TOOL_NAMES } from '../context/tool-contract.js';
 import { callDeviceContext, type DeviceContextOptions } from '../context/device-adapter.js';
-import { buildSpawnEnv, decodeUtf8Buffer, resolveExecutable, validateWorkingDirectory } from '../terminal-manager.js';
+import { buildSpawnEnv, decodeUtf8Buffer, resolveExecutable, terminalManager, validateWorkingDirectory } from '../terminal-manager.js';
 import { OutputContinuationStore } from '../utils/output-budget.js';
 
 const execFileAsync = promisify(execFile);
@@ -220,6 +220,18 @@ export class GatewayToolAdapter {
         return pid;
     }
 
+    private assertProcessIdentity(pid: number, args: any, tool: string): void {
+        const expectedExecutionId = String(args.expected_execution_id || '').trim();
+        const expectedGeneration = String(args.expected_process_runtime_generation || '').trim();
+        if (!expectedExecutionId && !expectedGeneration) return;
+        const actual = terminalManager.processIdentity(pid);
+        if (!actual
+            || (expectedExecutionId && actual.execution_id !== expectedExecutionId)
+            || (expectedGeneration && actual.runtime_generation !== expectedGeneration)) {
+            throw Object.assign(new Error(`Process session is stale for ${tool}`), { code: 'PROCESS_SESSION_STALE' });
+        }
+    }
+
     private async guardPath(requestedPath: unknown): Promise<string> {
         const value = String(requestedPath || '').trim();
         if (!value) throw new Error('Remote device path/working_directory is required');
@@ -374,6 +386,7 @@ export class GatewayToolAdapter {
         }
         if (tool === 'read_process_output') {
             const parsedPid = this.parseSessionPid(args.session_id, tool);
+            this.assertProcessIdentity(parsedPid, args, tool);
             return await dispatch('read_process_output', {
                 pid: parsedPid,
                 offset: args.offset,
@@ -383,6 +396,7 @@ export class GatewayToolAdapter {
         }
         if (tool === 'interact_with_process') {
             const parsedPid = this.parseSessionPid(args.session_id, tool);
+            this.assertProcessIdentity(parsedPid, args, tool);
             return await dispatch('interact_with_process', {
                 pid: parsedPid,
                 input: String(args.input ?? ''),
@@ -391,6 +405,7 @@ export class GatewayToolAdapter {
         }
         if (tool === 'terminate_process') {
             const parsedPid = this.parseSessionPid(args.session_id, tool);
+            this.assertProcessIdentity(parsedPid, args, tool);
             return await dispatch('force_terminate', {
                 pid: parsedPid
             });

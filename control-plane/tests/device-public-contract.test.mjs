@@ -19,6 +19,10 @@ test('device public MCP contract matches the frozen fixture', () => {
     changes: []
   });
   assert.deepEqual(current.tools.slice(0, 2).map(tool => tool.name), ['list_devices', 'project_list']);
+  const readProcess = current.tools.find(tool => tool.name === 'read_process_output');
+  assert.equal(readProcess.inputSchema.properties.offset.type, 'integer');
+  assert.equal('minimum' in readProcess.inputSchema.properties.offset, false, 'legacy negative tail must remain schema-callable');
+  assert.equal(readProcess.inputSchema.properties.cursor.type, 'string');
 });
 
 test('SDK v2 maps an internal device error to the frozen public JSON-RPC envelope', async t => {
