@@ -161,9 +161,16 @@ function authFailure(ws, message = 'authentication failed') {
   if (ws.readyState === WebSocket.OPEN) ws.close(4003, message.slice(0, 120));
 }
 
-function deviceBrokerError(message, code) {
+function deviceBrokerError(message, code, dispatchState) {
   const error = new Error(message);
   error.code = code;
+  if (dispatchState === 'not_dispatched') {
+    error.dispatchState = 'not_dispatched';
+    error.retrySafe = true;
+  } else if (dispatchState === 'ambiguous') {
+    error.dispatchState = 'ambiguous';
+    error.retrySafe = false;
+  }
   return error;
 }
 
@@ -1303,23 +1310,24 @@ export function createDeviceBroker(options = {}) {
   }) {
     const device = devices.get(String(deviceId || ''));
     if (device?.online && !refreshAuthorization(device)) {
-      throw deviceBrokerError(`Device ${deviceId} authorization changed or was revoked; it is offline.`, 'DEVICE_OFFLINE');
+      throw deviceBrokerError(`Device ${deviceId} authorization changed or was revoked; it is offline.`, 'DEVICE_OFFLINE', 'not_dispatched');
     }
     if (!device?.online || device.revoked || !device.socket || device.socket.readyState !== WebSocket.OPEN) {
-      throw deviceBrokerError(`Device ${deviceId} is offline or unknown.`, 'DEVICE_OFFLINE');
+      throw deviceBrokerError(`Device ${deviceId} is offline or unknown.`, 'DEVICE_OFFLINE', 'not_dispatched');
     }
     const currentRuntimeGeneration = effectiveRuntimeGeneration(device);
     if (expectedConnectionEpoch !== undefined && String(expectedConnectionEpoch) !== String(device.connectionEpoch)) {
-      throw deviceBrokerError('Process session is stale because the device connection changed.', 'PROCESS_SESSION_STALE');
+      throw deviceBrokerError('Process session is stale because the device connection changed.', 'PROCESS_SESSION_STALE', 'not_dispatched');
     }
     if (expectedExecutionRuntimeGeneration !== undefined &&
         String(expectedExecutionRuntimeGeneration) !== currentRuntimeGeneration) {
-      throw deviceBrokerError('Process session is stale because the execution runtime changed.', 'PROCESS_SESSION_STALE');
+      throw deviceBrokerError('Process session is stale because the execution runtime changed.', 'PROCESS_SESSION_STALE', 'not_dispatched');
     }
     if (device.runtimeReady === false) {
       throw deviceBrokerError(
         `Device ${deviceId} execution runtime is not ready${device.runtimeReason ? `: ${device.runtimeReason}` : '.'}`,
-        'DEVICE_NOT_READY'
+        'DEVICE_NOT_READY',
+        'not_dispatched'
       );
     }
     if (durableAuth && requireAccountOwnership) {
@@ -1351,22 +1359,23 @@ export function createDeviceBroker(options = {}) {
         if (current !== device || !device.online || device.revoked ||
             !device.socket || device.socket.readyState !== WebSocket.OPEN) {
           if (expectedConnectionEpoch !== undefined || expectedExecutionRuntimeGeneration !== undefined) {
-            throw deviceBrokerError('Process session is stale because the device connection changed.', 'PROCESS_SESSION_STALE');
+            throw deviceBrokerError('Process session is stale because the device connection changed.', 'PROCESS_SESSION_STALE', 'not_dispatched');
           }
-          throw deviceBrokerError(`Device ${deviceId} connection changed before dispatch.`, 'DEVICE_OFFLINE');
+          throw deviceBrokerError(`Device ${deviceId} connection changed before dispatch.`, 'DEVICE_OFFLINE', 'not_dispatched');
         }
         const dispatchRuntimeGeneration = effectiveRuntimeGeneration(device);
         if (expectedConnectionEpoch !== undefined && String(expectedConnectionEpoch) !== String(device.connectionEpoch)) {
-          throw deviceBrokerError('Process session is stale because the device connection changed.', 'PROCESS_SESSION_STALE');
+          throw deviceBrokerError('Process session is stale because the device connection changed.', 'PROCESS_SESSION_STALE', 'not_dispatched');
         }
         if (expectedExecutionRuntimeGeneration !== undefined &&
             String(expectedExecutionRuntimeGeneration) !== dispatchRuntimeGeneration) {
-          throw deviceBrokerError('Process session is stale because the execution runtime changed.', 'PROCESS_SESSION_STALE');
+          throw deviceBrokerError('Process session is stale because the execution runtime changed.', 'PROCESS_SESSION_STALE', 'not_dispatched');
         }
         if (device.runtimeReady === false) {
           throw deviceBrokerError(
             `Device ${deviceId} execution runtime is not ready${device.runtimeReason ? `: ${device.runtimeReason}` : '.'}`,
-            'DEVICE_NOT_READY'
+            'DEVICE_NOT_READY',
+            'not_dispatched'
           );
         }
         const dispatchContext = {
@@ -1388,7 +1397,7 @@ export function createDeviceBroker(options = {}) {
           if (pendingByWireRequestId.get(wireRequestId) === entry) pendingByWireRequestId.delete(wireRequestId);
           usageStore?.recordToolFailed(device.deviceId, 0, 'DEVICE_REQUEST_TIMEOUT');
           noteActivityFinished(device.deviceId, tool, 'timeout');
-          entry.reject(deviceBrokerError(`Device request ${requestId} timed out; it was not replayed.`, 'DEVICE_REQUEST_TIMEOUT'));
+          entry.reject(deviceBrokerError(`Device request ${requestId} timed out; it was not replayed.`, 'DEVICE_REQUEST_TIMEOUT', 'ambiguous'));
         }, timeoutMs);
         entry.timer = timer;
         timer.unref?.();
@@ -1402,7 +1411,8 @@ export function createDeviceBroker(options = {}) {
           if (pendingByWireRequestId.get(wireRequestId) === entry) pendingByWireRequestId.delete(wireRequestId);
           usageStore?.recordToolFailed(device.deviceId, 0, 'DEVICE_SEND_ERROR');
           noteActivityFinished(device.deviceId, tool, 'send_error');
-          entry.reject(error);
+          const ambiguous = deviceBrokerError(String(error?.message || error), String(error?.code || 'DEVICE_SEND_ERROR'), 'ambiguous');
+          entry.reject(ambiguous);
         });
       };
       try {

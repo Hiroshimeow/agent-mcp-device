@@ -101,3 +101,14 @@ test('cursor plus explicit legacy offset=0 is rejected before continuation consu
  const cursor=first._meta.output.next_cursor;assert(cursor);
  await assert.rejects(()=>adapter.call('read_process_output',{cursor,offset:0}),e=>e?.code==='OUTPUT_CURSOR_CONFLICT');
 });
+
+test('R32 trusted principal/session binding prevents cross-context continuation',async()=>{
+ const first=await adapter.call('shell_execute',{command,working_directory:cwd,timeout_ms:3000,__mcp_continuation_binding:'principal-a-session-1'});
+ const cursor=first._meta.output.next_cursor;assert(cursor);
+ await assert.rejects(
+   ()=>adapter.call('shell_execute',{cursor,__mcp_continuation_binding:'principal-b-session-1'}),
+   e=>e?.code==='OUTPUT_CURSOR_FOREIGN'
+ );
+ const second=await adapter.call('shell_execute',{cursor,__mcp_continuation_binding:'principal-a-session-1'});
+ assert(second);
+});

@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import { execFileSync } from 'node:child_process';
@@ -142,8 +142,24 @@ if (allowHttpLan) {
 const fallbackBaseUrl = `http://${advertisedHost}:${gatewayPort}`;
 // The operator dashboard is mounted on this same authenticated application.
 const staticBearerToken = env.MCP_BEARER_TOKEN;
+const staticBearerAccountId = String(env.MCP_BEARER_ACCOUNT_ID || '').trim();
 const runtimeProfile = getRuntimeProfile(env);
 const useStatefulMcpSessions = shouldUseStatefulSessionTransport(env.MCP_STATEFUL_SESSIONS);
+if (staticBearerAccountId && !/^[A-Za-z0-9._~-]{32,512}$/.test(String(staticBearerToken || ''))) {
+  throw new Error('Account-bound MCP bearer requires a 32-512 character URL-safe token.');
+}
+if (staticBearerAccountId && useStatefulMcpSessions) {
+  throw new Error('Account-bound MCP bearer requires stateless MCP transport.');
+}
+function matchesStaticBearer(authorization) {
+  if (!staticBearerAccountId) return isStaticBearerAuthorization(authorization, staticBearerToken);
+  const match = typeof authorization === 'string' && /^Bearer +([A-Za-z0-9._~-]{32,512})$/i.exec(authorization);
+  if (!match) return false;
+  return timingSafeEqual(
+    createHash('sha256').update(match[1]).digest(),
+    createHash('sha256').update(String(staticBearerToken || '')).digest()
+  );
+}
 const enableFilesystem = String(env.ENABLE_FILESYSTEM || 'true').toLowerCase() === 'true';
 const enableShell = String(env.ENABLE_SHELL || 'true').toLowerCase() === 'true';
 const debugAuth = envFlag(env.MCP_DEBUG_AUTH, false);
@@ -404,12 +420,22 @@ async function callRemoteDevice({
       tool,
       arguments: args
     });
+    const continuationBinding = ['read_text_file', 'shell_execute', 'start_process', 'read_process_output'].includes(tool)
+      ? createHash('sha256').update(JSON.stringify([
+          context.callerKey || 'anonymous',
+          context.accountId || null,
+          context.activitySessionId || null
+        ])).digest('hex')
+      : null;
+    const brokerArguments = continuationBinding
+      ? { ...args, __mcp_continuation_binding: continuationBinding }
+      : args;
     const brokerResult = await deviceBroker.callDevice({
       requestId,
       accountId: context.accountId || null,
       deviceId,
       tool,
-      arguments: args,
+      arguments: brokerArguments,
       ...(timeoutMs === undefined ? {} : { timeoutMs }),
       ...(expectedConnectionEpoch === undefined ? {} : { expectedConnectionEpoch }),
       ...(expectedExecutionRuntimeGeneration === undefined ? {} : { expectedExecutionRuntimeGeneration }),
@@ -765,7 +791,9 @@ function fingerprint(value) {
 }
 
 function callerKeyFromParts({ accountId = '', oauthClientId = '', staticBearer = false, sessionId = '' } = {}) {
-  const identity = accountId ? `account:${accountId}` : oauthClientId ? `oauth:${oauthClientId}` : staticBearer ? 'static-bearer' : 'anonymous';
+  const identity = staticBearer
+    ? (accountId ? `static-bearer:${accountId}` : 'static-bearer')
+    : accountId ? `account:${accountId}` : oauthClientId ? `oauth:${oauthClientId}` : 'anonymous';
   const digest = createHash('sha256')
     .update(sessionId ? `${identity}\nsession:${sessionId}` : identity)
     .digest('hex')
@@ -774,22 +802,27 @@ function callerKeyFromParts({ accountId = '', oauthClientId = '', staticBearer =
 }
 
 function callerKeyFromRequest(req) {
+  const staticBearer = matchesStaticBearer(req.headers.authorization);
+  const accountId = staticBearer ? (activeStaticBearerAccount()?.accountId || '') : (req.auth?.accountId || '');
   return callerKeyFromParts({
-    accountId: req.auth?.accountId || '',
+    accountId,
     oauthClientId: req.auth?.clientId || '',
-    staticBearer: isStaticBearerAuthorization(req.headers.authorization, staticBearerToken),
+    staticBearer,
     sessionId: useStatefulMcpSessions ? req.headers['mcp-session-id'] || '' : ''
   });
 }
 
 function callerCategoryFromRequest(req) {
-  if (isStaticBearerAuthorization(req.headers.authorization, staticBearerToken)) return 'static-bearer';
+  if (matchesStaticBearer(req.headers.authorization)) return 'static-bearer';
   if (req.auth?.clientId) return 'oauth';
   return 'anonymous';
 }
 
 function callerSubjectFromRequest(req) {
-  if (isStaticBearerAuthorization(req.headers.authorization, staticBearerToken)) return 'static-bearer';
+  if (matchesStaticBearer(req.headers.authorization)) {
+    const account = activeStaticBearerAccount();
+    return account ? `account:${account.accountId}` : 'static-bearer';
+  }
   if (req.auth?.accountId) return `account:${req.auth.accountId}`;
   return 'anonymous';
 }
@@ -982,8 +1015,18 @@ function getOAuthAuthMiddlewareForBaseUrl(baseUrl) {
   return middleware;
 }
 
+function activeStaticBearerAccount() {
+  if (!staticBearerAccountId) return null;
+  const account = accountStore.getAccount(staticBearerAccountId);
+  return account && account.role === 'user' && account.revokedAt === null ? account : null;
+}
+
 function mcpAuthMiddleware(req, res, next) {
-  if (isStaticBearerAuthorization(req.headers.authorization, staticBearerToken)) {
+  if (matchesStaticBearer(req.headers.authorization)) {
+    if (staticBearerAccountId && !activeStaticBearerAccount()) {
+      res.status(401).json({ error: 'invalid_token', error_description: 'Static bearer account unavailable' });
+      return;
+    }
     console.log('[auth] static-bearer accepted');
     setIncomingHeader(req, 'accept', 'application/json, text/event-stream');
     next();
@@ -1002,11 +1045,11 @@ function mcpAuthMiddleware(req, res, next) {
 
 function modernCallerContext(ctx = {}) {
   const authorization = ctx.requestInfo?.headers?.get?.('authorization') || '';
-  const staticBearer = isStaticBearerAuthorization(authorization, staticBearerToken);
-  const accountId = ctx.authInfo?.accountId || null;
+  const staticBearer = matchesStaticBearer(authorization);
+  const accountId = staticBearer ? (activeStaticBearerAccount()?.accountId || null) : (ctx.authInfo?.accountId || null);
   const oauthClientId = ctx.authInfo?.clientId || '';
   const callerCategory = staticBearer ? 'static-bearer' : oauthClientId ? 'oauth' : 'anonymous';
-  const callerSubject = staticBearer ? 'static-bearer' : accountId ? `account:${accountId}` : 'anonymous';
+  const callerSubject = accountId ? `account:${accountId}` : staticBearer ? 'static-bearer' : 'anonymous';
   return {
     era: ctx.era,
     accountId,
@@ -1030,6 +1073,26 @@ const modernNodeHandler = toNodeHandler(modernMcpHandler, {
 });
 
 const transports = {};
+const transportOwners = new WeakMap();
+
+function transportOwner(req) {
+  return JSON.stringify([
+    req.auth?.accountId || null,
+    req.auth?.activitySessionId || null,
+    req.auth?.clientId || null,
+    callerCategoryFromRequest(req)
+  ]);
+}
+
+function requireTransportOwner(req, res, transport) {
+  if (transportOwners.get(transport) === transportOwner(req)) return true;
+  res.status(403).json({
+    jsonrpc: '2.0',
+    error: { code: -32000, message: 'MCP session belongs to another authenticated principal' },
+    id: null
+  });
+  return false;
+}
 
 async function createTransport(req) {
   let transport;
@@ -1061,6 +1124,7 @@ async function createTransport(req) {
     if (sid && transports[sid]) delete transports[sid];
   };
 
+  transportOwners.set(transport, transportOwner(req));
   await server.connect(transport);
   return transport;
 }
@@ -1074,6 +1138,7 @@ const mcpPostHandler = async (req, res) => {
     let transport;
     if (useStatefulMcpSessions && sessionId && transports[sessionId]) {
       transport = transports[sessionId];
+      if (!requireTransportOwner(req, res, transport)) return;
     } else if (
       !useStatefulMcpSessions ||
       shouldCreateTransportForRequest(sessionId, req.body, transports) ||
@@ -1115,6 +1180,7 @@ const mcpGetHandler = async (req, res) => {
     return;
   }
 
+  if (!requireTransportOwner(req, res, transports[sessionId])) return;
   await transports[sessionId].handleRequest(req, res);
   console.log(`[mcp-get:finish] session=${sessionId || 'none'}`);
 };
@@ -1128,6 +1194,7 @@ const mcpDeleteHandler = async (req, res) => {
     return;
   }
 
+  if (!requireTransportOwner(req, res, transports[sessionId])) return;
   await transports[sessionId].handleRequest(req, res);
   console.log(`[mcp-delete:finish] session=${sessionId || 'none'}`);
 };

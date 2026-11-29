@@ -92,7 +92,7 @@ test('runtime readiness is independent from transport and legacy absence stays c
   assert.equal(notReadyState.runtimeReady, false);
   await assert.rejects(
     broker.callDevice({ deviceId: 'runtime-not-ready', tool: 'ping' }),
-    error => error?.code === 'DEVICE_NOT_READY'
+    error => error?.code === 'DEVICE_NOT_READY' && error?.dispatchState === 'not_dispatched' && error?.retrySafe === true
   );
 
   const legacy = await openDevice(port, { deviceId: 'runtime-legacy' });
@@ -175,7 +175,7 @@ test('process affinity rejects connection epoch and runtime generation drift', a
       expectedConnectionEpoch: 1,
       expectedExecutionRuntimeGeneration: 'runtime-b'
     }),
-    error => error?.code === 'PROCESS_SESSION_STALE'
+    error => error?.code === 'PROCESS_SESSION_STALE' && error?.dispatchState === 'not_dispatched' && error?.retrySafe === true
   );
 
   const statusPromise = nextMessage(first.ws);
@@ -199,7 +199,7 @@ test('process affinity rejects connection epoch and runtime generation drift', a
       expectedConnectionEpoch: 1,
       expectedExecutionRuntimeGeneration: 'runtime-a'
     }),
-    error => error?.code === 'PROCESS_SESSION_STALE'
+    error => error?.code === 'PROCESS_SESSION_STALE' && error?.dispatchState === 'not_dispatched' && error?.retrySafe === true
   );
 
   first.ws.close();
@@ -221,6 +221,24 @@ test('process affinity rejects connection epoch and runtime generation drift', a
       expectedConnectionEpoch: 1,
       expectedExecutionRuntimeGeneration: 'runtime-a'
     }),
-    error => error?.code === 'PROCESS_SESSION_STALE'
+    error => error?.code === 'PROCESS_SESSION_STALE' && error?.dispatchState === 'not_dispatched' && error?.retrySafe === true
+  );
+});
+
+test('R22 timeout after wire dispatch is ambiguous and never retry-safe', async t => {
+  const { broker, port } = await createHarness(t);
+  const { ws } = await openDevice(port, { deviceId: 'runtime-ambiguous' });
+  t.after(() => ws.close());
+  const pending = broker.callDevice({
+    requestId: 'runtime-ambiguous-1',
+    deviceId: 'runtime-ambiguous',
+    tool: 'ping',
+    timeoutMs: 80
+  });
+  const sent = await nextMessage(ws);
+  assert.equal(sent.type, 'tool_call');
+  await assert.rejects(
+    pending,
+    error => error?.code === 'DEVICE_REQUEST_TIMEOUT' && error?.dispatchState === 'ambiguous' && error?.retrySafe === false
   );
 });

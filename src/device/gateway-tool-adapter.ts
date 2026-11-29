@@ -323,27 +323,33 @@ export class GatewayToolAdapter {
         }
 
         const continuationTools = new Set(['read_text_file', 'shell_execute', 'start_process', 'read_process_output']);
-        const hasCursor = Object.prototype.hasOwnProperty.call(args, 'cursor');
-        if (hasCursor && tool === 'read_process_output' && Object.prototype.hasOwnProperty.call(args, 'offset')) {
+        const trustedContinuationBinding = String(args.__mcp_continuation_binding || '').trim();
+        const publicArgs = { ...args };
+        delete publicArgs.__mcp_continuation_binding;
+        const continuationBinding = trustedContinuationBinding
+            ? `${this.outputBinding}:${trustedContinuationBinding}`
+            : this.outputBinding;
+        const hasCursor = Object.prototype.hasOwnProperty.call(publicArgs, 'cursor');
+        if (hasCursor && tool === 'read_process_output' && Object.prototype.hasOwnProperty.call(publicArgs, 'offset')) {
             throw Object.assign(new Error('cursor cannot be combined with explicit offset, including offset=0'), {
                 code: 'OUTPUT_CURSOR_CONFLICT',
             });
         }
 
         // Outermost public boundary: nested file/edit dispatches do not record again.
-        return observePublicInvocation({ tool, args }, async () => {
+        return observePublicInvocation({ tool, args: publicArgs }, async () => {
             if (hasCursor) {
                 if (!continuationTools.has(tool)) {
                     throw Object.assign(new Error(`Output continuation is not supported for ${tool}`), {
                         code: 'OUTPUT_CURSOR_UNSUPPORTED',
                     });
                 }
-                return this.outputContinuation.continue(tool, String(args.cursor), this.outputBinding);
+                return this.outputContinuation.continue(tool, String(publicArgs.cursor), continuationBinding);
             }
 
-            const result = await this.executeCall(tool, args);
+            const result = await this.executeCall(tool, publicArgs);
             return continuationTools.has(tool)
-                ? this.outputContinuation.bound(tool, result, this.outputBinding)
+                ? this.outputContinuation.bound(tool, result, continuationBinding)
                 : result;
         }, this.observer);
     }

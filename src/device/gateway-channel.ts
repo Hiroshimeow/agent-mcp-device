@@ -20,6 +20,13 @@ const PROTOCOL_VERSION_V2 = 2;
 const HEARTBEAT_MS = 20_000;
 const MAX_OUTBOUND_MESSAGE_BYTES = 56 * 1024;
 
+export function reconnectDelayMs(attempt: number, random: () => number = Math.random): number {
+    const boundedAttempt = Math.max(0, Math.min(5, Math.floor(attempt)));
+    const base = Math.min(30_000, 1000 * 2 ** boundedAttempt);
+    const jitter = 0.8 + Math.max(0, Math.min(1, Number(random()) || 0)) * 0.4;
+    return Math.max(100, Math.min(30_000, Math.round(base * jitter)));
+}
+
 export type GatewayUpdateRequestOutcome =
     { mode: 'detached'; handoff: () => Promise<void> };
 
@@ -540,7 +547,7 @@ export class GatewayDeviceChannel {
 
     private scheduleReconnect(): void {
         if (this.shuttingDown || this.reconnectTimer) return;
-        const delay = Math.min(30_000, 1000 * 2 ** Math.min(this.reconnectAttempt, 5));
+        const delay = reconnectDelayMs(this.reconnectAttempt);
         this.reconnectAttempt += 1;
         this.reconnectTimer = setTimeout(() => {
             this.reconnectTimer = undefined;
