@@ -51,7 +51,7 @@ const eventually = async (fn, timeout = 3000) => {
   const end = Date.now() + timeout;
   let last;
   while (Date.now() < end) {
-    try { return fn(); } catch (error) { last = error; }
+    try { return await fn(); } catch (error) { last = error; }
     await new Promise(resolve => setTimeout(resolve, 50));
   }
   throw last || new Error('eventually timeout');
@@ -115,7 +115,15 @@ test('R17 timeout bounds initial wait but does not kill retained process', async
 test('R18/R19 owned tree is cancelled while unrelated sentinel survives and reparent limit is explicit', async t => {
   const sentinel = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { stdio: 'ignore', windowsHide: true });
   assert(sentinel.pid);
-  t.after(() => { try { sentinel.kill('SIGKILL'); } catch {} });
+  let childPid;
+  let grandPid;
+  t.after(() => {
+    for (const pid of [childPid, grandPid]) {
+      if (!pid) continue;
+      try { process.kill(pid, 'SIGKILL'); } catch {}
+    }
+    try { sentinel.kill('SIGKILL'); } catch {}
+  });
 
   const treeScript = path.join(cwd, 'tree.cjs');
   const childPidFile = path.join(cwd, 'child.pid');
@@ -139,8 +147,8 @@ test('R18/R19 owned tree is cancelled while unrelated sentinel survives and repa
     await fs.access(grandPidFile);
     return true;
   });
-  const childPid = Number(await fs.readFile(childPidFile, 'utf8'));
-  const grandPid = Number(await fs.readFile(grandPidFile, 'utf8'));
+  childPid = Number(await fs.readFile(childPidFile, 'utf8'));
+  grandPid = Number(await fs.readFile(grandPidFile, 'utf8'));
   assert(alive(childPid));
   assert(alive(grandPid));
   assert(alive(sentinel.pid));

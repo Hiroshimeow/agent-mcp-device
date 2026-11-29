@@ -326,9 +326,15 @@ export class GatewayToolAdapter {
         const trustedContinuationBinding = String(args.__mcp_continuation_binding || '').trim();
         const publicArgs = { ...args };
         delete publicArgs.__mcp_continuation_binding;
-        const continuationBinding = trustedContinuationBinding
+        const baseContinuationBinding = trustedContinuationBinding
             ? `${this.outputBinding}:${trustedContinuationBinding}`
             : this.outputBinding;
+        const processOutputStream = tool === 'read_process_output'
+            ? String(publicArgs.stream || 'merged')
+            : '';
+        const continuationBinding = processOutputStream
+            ? `${baseContinuationBinding}:stream=${processOutputStream}`
+            : baseContinuationBinding;
         const hasCursor = Object.prototype.hasOwnProperty.call(publicArgs, 'cursor');
         if (hasCursor && tool === 'read_process_output' && Object.prototype.hasOwnProperty.call(publicArgs, 'offset')) {
             throw Object.assign(new Error('cursor cannot be combined with explicit offset, including offset=0'), {
@@ -397,6 +403,7 @@ export class GatewayToolAdapter {
                 pid: parsedPid,
                 offset: args.offset,
                 length: args.length,
+                stream: args.stream,
                 timeout_ms: 5000
             });
         }

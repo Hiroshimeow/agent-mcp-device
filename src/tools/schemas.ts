@@ -42,6 +42,7 @@ export const ReadProcessOutputArgsSchema = z.object({
   timeout_ms: z.number().optional(),
   offset: z.number().optional(),   // Line offset: 0=from last read, positive=absolute, negative=tail
   length: z.number().optional(),   // Max lines to return (default from config.fileReadLineLimit)
+  stream: z.enum(['stdout', 'stderr']).optional(), // Omitted preserves legacy merged output
   verbose_timing: z.boolean().optional(),
 });
 

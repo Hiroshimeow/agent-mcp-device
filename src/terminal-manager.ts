@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'path';
 import { StringDecoder } from 'node:string_decoder';
 import { TextDecoder } from 'node:util';
-import { TerminalSession, CommandExecutionResult, ActiveSession, TimingInfo, OutputEvent } from './types.js';
+import { TerminalSession, CommandExecutionResult, ActiveSession, TimingInfo, OutputEvent, ProcessOutputStream, ProcessOutputStreamState } from './types.js';
 import { DEFAULT_COMMAND_TIMEOUT } from './config.js';
 import { configManager } from './config-manager.js';
 import {capture} from "./utils/capture.js";
@@ -105,7 +105,8 @@ export function decodeUtf8Buffer(buffer: Buffer): { text: string; encodingLoss: 
 interface CompletedSession {
   executionId: string;
   pid: number;
-  outputLines: string[];       // Line-based buffer (consistent with active sessions)
+  outputLines: string[];       // Legacy merged line buffer
+  streamOutput: Record<ProcessOutputStream, ProcessOutputStreamState>;
   exitCode: number | null;
   startTime: Date;
   endTime: Date;
@@ -415,6 +416,10 @@ export class TerminalManager {
       outputLines: [],           // Line-based buffer
       lastReadIndex: 0,          // Track where "new" output starts
       lastReadOffset: 0,         // Character offset inside a partially consumed line
+      streamOutput: {
+        stdout: { outputLines: [], lastReadIndex: 0, lastReadOffset: 0, bufferedChars: 0, evictedLines: 0, evictedChars: 0 },
+        stderr: { outputLines: [], lastReadIndex: 0, lastReadOffset: 0, bufferedChars: 0, evictedLines: 0, evictedChars: 0 }
+      },
       outputVersion: 0,
       outputWaiters: new Set(),
       isBlocked: false,
@@ -516,7 +521,7 @@ export class TerminalManager {
             output = output.slice(-Math.floor(MAX_WAIT_OUTPUT_CHARS / 2));
           }
         }
-        // Append to line-based buffer
+        this.appendToStreamBuffer(session.streamOutput.stdout, text);
         this.appendToLineBuffer(session, text);
 
         // Record output event if collecting timing
@@ -567,7 +572,7 @@ export class TerminalManager {
             output = output.slice(-Math.floor(MAX_WAIT_OUTPUT_CHARS / 2));
           }
         }
-        // Append to line-based buffer
+        this.appendToStreamBuffer(session.streamOutput.stderr, text);
         this.appendToLineBuffer(session, text);
 
         // Record output event if collecting timing
@@ -623,10 +628,12 @@ export class TerminalManager {
         try { stderrValidator.decode(); } catch { encodingLoss = true; }
         if (stdoutTail) {
           if (!resolved) output += stdoutTail;
+          this.appendToStreamBuffer(session.streamOutput.stdout, stdoutTail);
           this.appendToLineBuffer(session, stdoutTail);
         }
         if (stderrTail) {
           if (!resolved) output += stderrTail;
+          this.appendToStreamBuffer(session.streamOutput.stderr, stderrTail);
           this.appendToLineBuffer(session, stderrTail);
         }
         resolveOnce({
@@ -641,6 +648,10 @@ export class TerminalManager {
           executionId: session.executionId,
           pid: childProcess.pid,
           outputLines: [...session.outputLines],
+          streamOutput: {
+            stdout: { ...session.streamOutput.stdout, outputLines: [...session.streamOutput.stdout.outputLines] },
+            stderr: { ...session.streamOutput.stderr, outputLines: [...session.streamOutput.stderr.outputLines] }
+          },
           exitCode: processExitCode ?? code,
           startTime: session.startTime,
           endTime: new Date(),
@@ -683,6 +694,34 @@ export class TerminalManager {
       session.outputWaiters.add(done);
       timer = setTimeout(done, timeoutMs);
     });
+  }
+
+  private appendToStreamBuffer(state: ProcessOutputStreamState, text: string): void {
+    if (!text) return;
+    const lines = text.split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (state.outputLines.length === 0) state.outputLines.push(line);
+      else if (i === 0) state.outputLines[state.outputLines.length - 1] += line;
+      else state.outputLines.push(line);
+    }
+    state.bufferedChars += text.length;
+    let lastIndex = state.outputLines.length - 1;
+    while (state.outputLines[lastIndex].length > MAX_LINE_CHARS) {
+      const overlong = state.outputLines[lastIndex];
+      state.outputLines[lastIndex] = overlong.slice(0, MAX_LINE_CHARS);
+      state.outputLines.push(overlong.slice(MAX_LINE_CHARS));
+      state.bufferedChars += 1;
+      lastIndex++;
+    }
+    while (state.bufferedChars > MAX_BUFFERED_OUTPUT_CHARS && state.outputLines.length > 1) {
+      const dropped = state.outputLines.shift()!;
+      const droppedJoinedChars = dropped.length + 1;
+      state.bufferedChars -= droppedJoinedChars;
+      state.evictedChars += droppedJoinedChars;
+      state.evictedLines++;
+      if (state.lastReadIndex > 0) state.lastReadIndex--;
+    }
   }
 
   private appendToLineBuffer(session: TerminalSession, text: string): void {
@@ -759,9 +798,57 @@ export class TerminalManager {
     }
   }
 
-  readOutputPaginated(pid: number, offset: number = 0, length: number = 1000): PaginatedOutputResult | null {
+  private readStreamOutput(
+    state: ProcessOutputStreamState,
+    offset: number,
+    length: number,
+    isComplete: boolean,
+    exitCode?: number | null,
+    runtimeMs?: number
+  ): PaginatedOutputResult {
+    if (offset === 0 && state.outputLines.length > 0) {
+      const start = Math.min(state.lastReadIndex, state.outputLines.length - 1);
+      const first = state.outputLines[start].slice(state.lastReadOffset);
+      const tail = state.outputLines.slice(start + 1, start + length);
+      const lines = first || tail.length === 0 ? [first, ...tail] : tail;
+      state.lastReadIndex = Math.min(start + lines.length - 1, state.outputLines.length - 1);
+      state.lastReadOffset = state.outputLines[state.lastReadIndex].length;
+      return {
+        lines,
+        totalLines: state.outputLines.length,
+        readFrom: start,
+        readCount: lines.length,
+        remaining: Math.max(0, state.outputLines.length - start - lines.length),
+        isComplete,
+        exitCode,
+        runtimeMs,
+        evictedLines: state.evictedLines
+      };
+    }
+    const result = this.readFromLineBuffer(
+      state.outputLines,
+      offset,
+      length,
+      state.lastReadIndex,
+      (newIndex) => { state.lastReadIndex = newIndex; state.lastReadOffset = 0; },
+      isComplete,
+      exitCode,
+      runtimeMs
+    );
+    result.evictedLines = state.evictedLines;
+    return result;
+  }
+
+  readOutputPaginated(pid: number, offset: number = 0, length: number = 1000, stream?: ProcessOutputStream): PaginatedOutputResult | null {
     // First check active sessions
     const session = this.sessions.get(pid);
+    if (stream && session) return this.readStreamOutput(session.streamOutput[stream], offset, length, false);
+    if (stream) {
+      const completed = this.completedSessions.get(pid);
+      if (!completed) return null;
+      const runtimeMs = completed.endTime.getTime() - completed.startTime.getTime();
+      return this.readStreamOutput(completed.streamOutput[stream], offset, length, true, completed.exitCode, runtimeMs);
+    }
     if (session && offset === 0 && session.outputLines.length > 0) {
       const start = Math.min(session.lastReadIndex, session.outputLines.length - 1);
       const first = session.outputLines[start].slice(session.lastReadOffset);

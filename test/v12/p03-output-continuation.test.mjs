@@ -96,6 +96,29 @@ test('R13/R15 explicit absolute reread remains repeatable; legacy offset0 and ne
  assert.doesNotMatch(tail,/B\nC/);
 });
 
+test('R16 retained stdout/stderr are independently readable and stream cursor cannot cross streams',async()=>{
+ const streamScript=path.join(cwd,'streams.cjs');
+ await fs.writeFile(streamScript,"process.stdout.write('S'.repeat(100*1024));process.stderr.write('E'.repeat(100*1024));");
+ const started=await adapter.call('start_process',{command:'node streams.cjs',working_directory:cwd,timeout_ms:1000});
+ const sid=started.session_id;assert.match(String(sid),/^[1-9]\d*$/);
+ await new Promise(r=>setTimeout(r,150));
+ const stdoutPages=await collect('read_process_output',{session_id:sid,stream:'stdout',offset:0,length:10000});
+ const stderrPages=await collect('read_process_output',{session_id:sid,stream:'stderr',offset:0,length:10000});
+ assert.match(contentText(stdoutPages),/S{102400}/);
+ assert.doesNotMatch(contentText(stdoutPages),/E{1024}/);
+ assert.match(contentText(stderrPages),/E{102400}/);
+ assert.doesNotMatch(contentText(stderrPages),/S{1024}/);
+
+ const again=await adapter.call('start_process',{command:'node streams.cjs',working_directory:cwd,timeout_ms:1000});
+ const sid2=again.session_id;await new Promise(r=>setTimeout(r,150));
+ const first=await adapter.call('read_process_output',{session_id:sid2,stream:'stdout',offset:0,length:10000});
+ const cursor=first._meta?.output?.next_cursor;assert.equal(typeof cursor,'string');
+ await assert.rejects(
+   ()=>adapter.call('read_process_output',{session_id:sid2,stream:'stderr',cursor}),
+   e=>e?.code==='OUTPUT_CURSOR_FOREIGN'||e?.code==='OUTPUT_CURSOR_INVALID'
+ );
+});
+
 test('cursor plus explicit legacy offset=0 is rejected before continuation consumption',async()=>{
  const first=await adapter.call('shell_execute',{command,working_directory:cwd,timeout_ms:3000});
  const cursor=first._meta.output.next_cursor;assert(cursor);

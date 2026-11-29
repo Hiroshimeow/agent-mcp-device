@@ -14,6 +14,17 @@ export interface ProcessInfo {
   memory: string;
 }
 
+export type ProcessOutputStream = 'stdout' | 'stderr';
+
+export interface ProcessOutputStreamState {
+  outputLines: string[];
+  lastReadIndex: number;
+  lastReadOffset: number;
+  bufferedChars: number;
+  evictedLines: number;
+  evictedChars: number;
+}
+
 export interface TerminalSession {
   executionId: string;
   pid: number;
@@ -21,6 +32,7 @@ export interface TerminalSession {
   outputLines: string[];      // Line-based buffer (persistent, capped — oldest lines evicted)
   lastReadIndex: number;      // Track line containing the next unread output
   lastReadOffset: number;     // Character offset within lastReadIndex for partial-line drains
+  streamOutput: Record<ProcessOutputStream, ProcessOutputStreamState>;
   outputVersion: number;      // Monotonic progress counter for output/completion waits
   outputWaiters: Set<() => void>;
   isBlocked: boolean;

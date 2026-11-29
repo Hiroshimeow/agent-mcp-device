@@ -288,6 +288,7 @@ export async function readProcessOutput(args: unknown): Promise<ServerResult> {
     timeout_ms = 5000, 
     offset = 0,                    // 0 = from last read, positive = absolute, negative = tail
     length = defaultLength,        // Default from config, same as file reading
+    stream,
     verbose_timing = false 
   } = parsed.data;
 
@@ -297,16 +298,17 @@ export async function readProcessOutput(args: unknown): Promise<ServerResult> {
   // For active sessions with no unread bytes yet, wait on output/completion progress.
   const session = terminalManager.getSession(pid);
   if (session && offset === 0) {
-    const currentLine = session.outputLines[session.lastReadIndex];
-    const hasUnread = currentLine !== undefined && session.lastReadOffset < currentLine.length
-      || session.outputLines.length - 1 > session.lastReadIndex;
+    const readState = stream ? session.streamOutput[stream] : session;
+    const currentLine = readState.outputLines[readState.lastReadIndex];
+    const hasUnread = currentLine !== undefined && readState.lastReadOffset < currentLine.length
+      || readState.outputLines.length - 1 > readState.lastReadIndex;
     if (!hasUnread) {
       await terminalManager.waitForOutputProgress(pid, session.outputVersion, timeout_ms);
     }
   }
 
   // Read output with pagination
-  const result = terminalManager.readOutputPaginated(pid, offset, length);
+  const result = terminalManager.readOutputPaginated(pid, offset, length, stream);
   
   if (!result) {
     return {
@@ -372,7 +374,7 @@ export async function readProcessOutput(args: unknown): Promise<ServerResult> {
       type: "text",
       text: `${statusMessage}\n\n${responseText}${processStateMessage}${timingMessage}`
     }],
-    _meta: { process: { ...terminalManager.processIdentity(pid), read_from: result.readFrom,
+    _meta: { process: { ...terminalManager.processIdentity(pid), stream: stream ?? 'merged', read_from: result.readFrom,
       read_count: result.readCount, evicted_lines: result.evictedLines, is_complete: result.isComplete } },
   };
 }
