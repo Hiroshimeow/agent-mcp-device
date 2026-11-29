@@ -315,11 +315,16 @@ export class GatewayToolAdapter {
         };
 
         if (tool === 'read_text_file') {
-            return await dispatch('read_file', {
+            const request: Record<string, unknown> = {
                 path: await this.guardPath(args.path),
-                offset: Number(args.offset ?? 0),
-                length: Number(args.length ?? 200)
-            });
+            };
+            if (args.head !== undefined) request.head = args.head;
+            if (args.tail !== undefined) request.tail = args.tail;
+            if (args.offset !== undefined) request.offset = args.offset;
+            if (args.length !== undefined) request.length = args.length;
+            if (args.head === undefined && args.tail === undefined && args.offset === undefined) request.offset = 0;
+            if (args.head === undefined && args.tail === undefined && args.length === undefined) request.length = 200;
+            return await dispatch('read_file', request);
         }
         if (tool === 'write_file') {
             return await dispatch('write_file', {

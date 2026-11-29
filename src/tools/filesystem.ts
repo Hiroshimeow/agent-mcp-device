@@ -438,12 +438,28 @@ export async function readFileFromDisk(
     filePath: string,
     options?: ReadOptions
 ): Promise<FileResult> {
-    const { offset = 0, sheet, range } = options ?? {};
-    let { length } = options ?? {};
+    const { sheet, range, head, tail } = options ?? {};
+    let offset = options?.offset ?? 0;
+    let length = options?.length;
 
     // Add validation for required parameters
     if (!filePath || typeof filePath !== 'string') {
         throw new Error('Invalid file path provided');
+    }
+
+    const headTailMode = head !== undefined || tail !== undefined;
+    if (head !== undefined && tail !== undefined) {
+        throw new Error('head and tail are mutually exclusive');
+    }
+    if (headTailMode && (options?.offset !== undefined || options?.length !== undefined)) {
+        throw new Error('head/tail cannot be combined with legacy offset/length');
+    }
+    if (head !== undefined) {
+        offset = 0;
+        length = head;
+    } else if (tail !== undefined) {
+        offset = tail === 0 ? 0 : -tail;
+        length = tail;
     }
 
     // Get default length from config if not provided
@@ -580,10 +596,10 @@ export async function readFile(
     filePath: string,
     options?: ReadOptions
 ): Promise<FileResult> {
-    const { isUrl, offset, length, sheet, range } = options ?? {};
+    const { isUrl } = options ?? {};
     return isUrl
         ? readFileFromUrl(filePath)
-        : readFileFromDisk(filePath, { offset, length, sheet, range });
+        : readFileFromDisk(filePath, options);
 }
 
 /**

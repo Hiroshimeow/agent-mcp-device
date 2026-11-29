@@ -59,8 +59,10 @@ export const KillProcessArgsSchema = z.object({
 export const ReadFileArgsSchema = z.object({
   path: z.string(),
   isUrl: z.boolean().optional().default(false),
-  offset: z.number().optional().default(0),
-  length: z.number().optional().default(1000),
+  offset: z.number().int().safe().optional(),
+  length: z.number().int().nonnegative().safe().optional(),
+  head: z.number().int().nonnegative().safe().optional(),
+  tail: z.number().int().nonnegative().safe().optional(),
   sheet: z.string().optional(),  // String only for MCP client compatibility (Cursor doesn't support union types in JSON Schema)
   range: z.string().optional(),
   options: z.record(z.any()).optional(),
@@ -68,6 +70,14 @@ export const ReadFileArgsSchema = z.object({
   // LLM. 'ui' calls are excluded from tool-call telemetry; see isUiOriginCall
   // in server.ts.
   origin: z.enum(['ui', 'llm']).optional(),
+}).superRefine((value, ctx) => {
+  const headTail = value.head !== undefined || value.tail !== undefined;
+  if (value.head !== undefined && value.tail !== undefined) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'head and tail are mutually exclusive' });
+  }
+  if (headTail && (value.offset !== undefined || value.length !== undefined)) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'head/tail cannot be combined with legacy offset/length' });
+  }
 });
 
 export const ReadMultipleFilesArgsSchema = z.object({

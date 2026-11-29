@@ -102,10 +102,15 @@ export async function handleReadFile(args: unknown): Promise<ServerResult> {
             sheetParam = parseInt(parsed.sheet, 10);
         }
 
+        const headTailMode = parsed.head !== undefined || parsed.tail !== undefined;
         const options: ReadOptions = {
             isUrl: parsed.isUrl,
-            offset: parsed.offset ?? 0,
-            length: parsed.length ?? defaultLimit,
+            ...(headTailMode ? {} : {
+                offset: parsed.offset ?? 0,
+                length: parsed.length ?? defaultLimit,
+            }),
+            head: parsed.head,
+            tail: parsed.tail,
             sheet: sheetParam,
             range: parsed.range
         };

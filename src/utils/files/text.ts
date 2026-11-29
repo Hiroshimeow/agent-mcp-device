@@ -289,16 +289,25 @@ export class TextFileHandler implements FileHandler {
         fileTotalLines?: number,
         signal?: AbortSignal
     ): Promise<FileResult> {
+        if (n === 0) {
+            const content = includeStatusMessage
+                ? `${this.generateEnhancedStatusMessage(0, 0, fileTotalLines, true)}\n\n`
+                : '';
+            return { content, mimeType, metadata: {} };
+        }
+
         const fd = await fs.open(filePath, 'r');
         try {
             const stats = await fd.stat();
-            const fileSize = stats.size;
+            let position = stats.size;
+            let newlineCount = 0;
+            const chunks: Buffer[] = [];
 
-            let position = fileSize;
-            let lines: string[] = [];
-            let partialLine = '';
-
-            while (position > 0 && lines.length < n) {
+            // Keep raw chunks until we have one delimiter before the earliest
+            // requested line (or reached byte zero). Decode once after
+            // concatenation so a UTF-8 code point split at a reverse chunk
+            // boundary is never replaced.
+            while (position > 0 && newlineCount < n + 1) {
                 if (signal?.aborted) {
                     const err = new Error('Read aborted') as NodeJS.ErrnoException;
                     err.code = 'ABORT_ERR';
@@ -306,22 +315,16 @@ export class TextFileHandler implements FileHandler {
                 }
                 const readSize = Math.min(READ_PERFORMANCE_THRESHOLDS.CHUNK_SIZE, position);
                 position -= readSize;
-
-                const buffer = Buffer.alloc(readSize);
-                await fd.read(buffer, 0, readSize, position);
-
-                const chunk = buffer.toString('utf-8');
-                const text = chunk + partialLine;
-                const chunkLines = text.split('\n');
-
-                partialLine = chunkLines.shift() || '';
-                lines = chunkLines.concat(lines);
+                const buffer = Buffer.allocUnsafe(readSize);
+                const { bytesRead } = await fd.read(buffer, 0, readSize, position);
+                const chunk = bytesRead === readSize ? buffer : buffer.subarray(0, bytesRead);
+                chunks.unshift(chunk);
+                for (const byte of chunk) if (byte === 0x0a) newlineCount++;
             }
 
-            if (position === 0 && partialLine) {
-                lines.unshift(partialLine);
-            }
-
+            const text = Buffer.concat(chunks).toString('utf8');
+            const lines = text.split(/\r?\n/);
+            if (lines[lines.length - 1] === '') lines.pop();
             const result = lines.slice(-n);
             const content = includeStatusMessage
                 ? `${this.generateEnhancedStatusMessage(result.length, -n, fileTotalLines, true)}\n\n${result.join('\n')}`
@@ -346,31 +349,44 @@ export class TextFileHandler implements FileHandler {
         encoding?: BufferEncoding,
         start?: number
     ): Promise<FileResult> {
+        if (requestedLines === 0) {
+            const content = includeStatusMessage
+                ? `${this.generateEnhancedStatusMessage(0, 0, fileTotalLines, true)}\n\n`
+                : '';
+            return { content, mimeType, metadata: {} };
+        }
+
         const rl = createInterface({
             input: createReadStream(filePath, { signal, encoding, start }),
             crlfDelay: Infinity
         });
 
-        const buffer: string[] = new Array(requestedLines);
+        // Grow only to min(actual line count, requestedLines); never allocate
+        // an array sized from an untrusted huge tail count.
+        const buffer: string[] = [];
         let bufferIndex = 0;
         let totalLines = 0;
 
         for await (const line of rl) {
-            buffer[bufferIndex] = line;
-            bufferIndex = (bufferIndex + 1) % requestedLines;
+            if (buffer.length < requestedLines) {
+                buffer.push(line);
+            } else {
+                buffer[bufferIndex] = line;
+                bufferIndex = (bufferIndex + 1) % requestedLines;
+            }
             totalLines++;
         }
 
         rl.close();
 
         let result: string[];
-        if (totalLines >= requestedLines) {
+        if (totalLines > requestedLines) {
             result = [
                 ...buffer.slice(bufferIndex),
                 ...buffer.slice(0, bufferIndex)
-            ].filter(line => line !== undefined);
+            ];
         } else {
-            result = buffer.slice(0, totalLines);
+            result = buffer;
         }
 
         const content = includeStatusMessage

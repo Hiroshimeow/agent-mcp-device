@@ -74,11 +74,17 @@ export interface ReadOptions {
     /** Whether the path is a URL */
     isUrl?: boolean;
 
-    /** Starting line/row number (for text/excel) */
+    /** Starting line/row number (for text/excel). Legacy mode. */
     offset?: number;
 
-    /** Maximum number of lines/rows to read */
+    /** Maximum number of lines/rows to read. Legacy mode. */
     length?: number;
+
+    /** Read the first N lines. Mutually exclusive with tail and legacy offset/length. */
+    head?: number;
+
+    /** Read the last N lines. Mutually exclusive with head and legacy offset/length. */
+    tail?: number;
 
     /** Excel-specific: Sheet name or index */
     sheet?: string | number;
