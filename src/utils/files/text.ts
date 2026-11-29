@@ -153,6 +153,26 @@ export class TextFileHandler implements FileHandler {
         return undefined;
     }
 
+    private async fileEndsWithNewline(
+        filePath: string,
+        encoding: BufferEncoding = 'utf8'
+    ): Promise<boolean> {
+        const fd = await fs.open(filePath, 'r');
+        try {
+            const stats = await fd.stat();
+            if (stats.size === 0) return false;
+            const width = encoding === 'utf16le' ? 2 : 1;
+            if (stats.size < width) return false;
+            const buffer = Buffer.alloc(width);
+            await fd.read(buffer, 0, width, stats.size - width);
+            return encoding === 'utf16le'
+                ? buffer[0] === 0x0a && buffer[1] === 0x00
+                : buffer[0] === 0x0a;
+        } finally {
+            await fd.close();
+        }
+    }
+
     /**
      * Generate enhanced status message
      */
@@ -432,13 +452,16 @@ export class TextFileHandler implements FileHandler {
             stream.destroy();
         }
 
+        const coversEnd = fileTotalLines !== undefined && offset + result.length >= fileTotalLines;
+        const preserveFinalNewline = coversEnd && await this.fileEndsWithNewline(filePath, encoding ?? 'utf8');
+        const body = result.join('\n') + (preserveFinalNewline && result.length > 0 ? '\n' : '');
+
         if (includeStatusMessage) {
             const statusMessage = this.generateEnhancedStatusMessage(result.length, offset, fileTotalLines, false);
-            const content = `${statusMessage}\n\n${result.join('\n')}`;
+            const content = `${statusMessage}\n\n${body}`;
             return { content, mimeType, metadata: {} };
         } else {
-            const content = result.join('\n');
-            return { content, mimeType, metadata: {} };
+            return { content: body, mimeType, metadata: {} };
         }
     }
 
