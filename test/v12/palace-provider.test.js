@@ -116,6 +116,28 @@ test('public list cursor is stable, tamper-evident and bound to query and princi
   await assert.rejects(p.invoke('knowledge.list',{...input,projectId:'fixture-b',cursor:p1.nextCursor}),/INVALID_CURSOR/);
 });
 
+test('public list cursor expires after authoritative status, scope or version transitions',async t=>{
+  for(const transition of ['withdraw','scope','version']){
+    const f=await fixture(t),p=await f.open();
+    for(const id of ['state-001','state-002','state-003'])
+      await importCard(p,id,'fixture state token','fixture state token',{projectId:'fixture-a'});
+    const input={query:'fixture state token',projectId:'fixture-a',limit:1,maxBytes:65536};
+    const before=await p.invoke('knowledge.list',input);assert.ok(before.nextCursor);
+    if(transition==='withdraw')
+      await importCard(p,'state-001','fixture state token','fixture state token',{projectId:'fixture-a',version:2,status:'withdrawn'});
+    else if(transition==='scope')
+      await importCard(p,'state-001','fixture state token','fixture state token',{projectId:'fixture-b',version:2});
+    else
+      await importCard(p,'state-001','fixture state token','fixture state token',{projectId:'fixture-a',version:2});
+    await assert.rejects(p.invoke('knowledge.list',{...input,cursor:before.nextCursor}),/INVALID_CURSOR/);
+    const fresh1=await p.invoke('knowledge.list',input);
+    if(fresh1.nextCursor){
+      const fresh2=await p.invoke('knowledge.list',{...input,cursor:fresh1.nextCursor});
+      assert.ok(fresh2.items.length);
+    }
+  }
+});
+
 test('runtime roots preserve bounded known-source discovery; explicit isolated roots stay narrow',()=>{
   const dataRoot=join(tmpdir(),'mcp-v12-catalog-only'),runtimeLogs=join(dataRoot,'logs');
   const isolated=new SourceCatalog({dataRoot,deviceId:'fixture',sourceRoots:[runtimeLogs]});

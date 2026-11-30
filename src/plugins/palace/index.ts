@@ -128,7 +128,8 @@ class Provider implements PalaceProvider {
   private listCursorContext(input:Input):string {
     return canonical({
       projectId:text(input.projectId,512),query:text(input.query,2048),kind:text(input.kind,64),
-      status:text(input.status,64),visibility:text(input.visibility,64),includeInactive:input.includeInactive===true
+      status:text(input.status,64),visibility:text(input.visibility,64),includeInactive:input.includeInactive===true,
+      authorityEpoch:this.db.authorityEpoch()
     });
   }
   private encodeListCursor(id:string,input:Input):string {

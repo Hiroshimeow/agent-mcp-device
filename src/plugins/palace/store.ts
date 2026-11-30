@@ -160,6 +160,7 @@ export class PalaceStore {
   }
   getMeta(key:string):string {return String((this.db.prepare('SELECT value FROM meta WHERE key=?').get(key) as Row|undefined)?.value??'');}
   setMeta(key:string,value:string):void {this.db.prepare('INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key,value);}
+  authorityEpoch():number {const value=Number(this.getMeta('authorityEpoch')||'0');return Number.isSafeInteger(value)&&value>=0?value:0;}
   get(id:string,version?:number):KnowledgeCard|undefined {
     const row=(version===undefined?this.db.prepare('SELECT json FROM cards WHERE id=?').get(id):
       this.db.prepare('SELECT json FROM versions WHERE id=? AND version=?').get(id,version)) as Row|undefined;
@@ -185,6 +186,7 @@ export class PalaceStore {
       if(parent===card.id)throw new Error('DERIVATION_CYCLE');
       this.db.prepare('INSERT OR IGNORE INTO derivations(parent,child) VALUES(?,?)').run(parent,card.id);
     }
+    this.setMeta('authorityEpoch',String(this.authorityEpoch()+1));
   }
   saveEvidence(location:EvidenceLocation):void {
     const old=this.evidence(location.evidence.id);
