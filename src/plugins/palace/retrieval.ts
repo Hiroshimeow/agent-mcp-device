@@ -50,15 +50,14 @@ export function rankCandidates(cards:KnowledgeCard[],query:string,limit:number):
     if(!rows.length)return [];
   }
   const frequencies=new Map(terms.map(term=>[term,rows.filter(row=>row.terms.has(term)).length]));
-  // Long cross-language queries may have only one shared lexical anchor. Admit that
-  // anchor only when it is in the card summary and rare in the bounded candidate set.
+  // Long cross-language queries may have only one shared lexical topic. Admit it
+  // only when the query term exactly names the card summary; generic shared words are not evidence.
   const minimum=terms.length>=3?2:1;
   const ranked=rows.map(row=>{
     const matched=terms.filter(term=>row.terms.has(term));
     const information=matched.reduce((score,term)=>score+Math.log(1+(rows.length+1)/((frequencies.get(term)??0)+1)),0);
     const exactSummary=terms.some(term=>row.summaryText===term);
-    const summaryAnchor=matched.length===1&&matched[0].length>=4&&row.summary.has(matched[0])&&
-      ((frequencies.get(matched[0])??0)<=2||exactSummary);
+    const summaryAnchor=matched.length===1&&matched[0].length>=4&&exactSummary;
     return {...row,matches:matched.length,score:information*(.5+matched.length/terms.length),summaryAnchor,exactSummary};
   }).filter(row=>row.matches>=minimum||row.summaryAnchor)
     .sort((a,b)=>Number(b.exactSummary)-Number(a.exactSummary)||b.score-a.score||
