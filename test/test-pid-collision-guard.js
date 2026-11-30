@@ -3,8 +3,10 @@ import childProcess from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { syncBuiltinESMExports } from 'node:module';
 import { readFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import { TerminalManager } from '../dist/terminal-manager.js';
 import { observePublicInvocation } from '../dist/context/capture.js';
+import { OutputContinuationStore } from '../dist/utils/output-budget.js';
 
 async function testPidCollisionGuard() {
     console.log('Testing PID collision cleanup and numeric/string session IDs...');
@@ -56,11 +58,11 @@ async function testPidCollisionGuard() {
     const classSource = source.slice(source.indexOf('export class GatewayToolAdapter'))
         .replace('export class GatewayToolAdapter', 'class GatewayToolAdapter');
     const calls = [];
-    const Adapter = new Function('configuredGatewayRoots', 'validatePath', 'dispatchToolCall', 'assertSuccess', 'observePublicInvocation',
+    const Adapter = new Function('configuredGatewayRoots', 'validatePath', 'dispatchToolCall', 'assertSuccess', 'observePublicInvocation', 'OutputContinuationStore', 'randomUUID',
         `${classSource}\nreturn GatewayToolAdapter;`)(
         () => [], async value => value,
         async (tool, args) => { calls.push({ tool, args }); return { content: [] }; },
-        value => value, observePublicInvocation
+        value => value, observePublicInvocation, OutputContinuationStore, randomUUID
     );
     const adapter = new Adapter();
     for (const [tool, dispatchedTool] of [
