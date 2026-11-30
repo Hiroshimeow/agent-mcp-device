@@ -188,8 +188,13 @@ test('local_wiki stays hidden from tools/list in every runtime profile while dis
       for (const required of ['list_devices', 'external_tool_search', 'external_tool_call_read', 'skill_catalog', 'load_skill']) {
         assert.ok(names.includes(required), profile + ': missing ' + required);
       }
+      if (profile !== 'safe') {
+        for (const required of ['write_file', 'edit_file', 'external_tool_call_write']) {
+          assert.ok(names.includes(required), profile + ': missing ' + required);
+        }
+      }
       if (profile === 'yolo') {
-        for (const required of ['image_preview', 'interact_with_process', 'external_tool_call_write']) {
+        for (const required of ['image_preview', 'interact_with_process']) {
           assert.ok(names.includes(required), profile + ': missing ' + required);
         }
       }

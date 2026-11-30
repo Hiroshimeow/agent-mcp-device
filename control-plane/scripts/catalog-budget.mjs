@@ -4,6 +4,8 @@ export function catalogToolBytes(tool) {
 
 export const DEFAULT_LOCAL_EAGER_TOOL_NAMES = Object.freeze([
   'read_text_file',
+  'write_file',
+  'edit_file',
   'shell_execute',
   'start_process',
   'read_process_output',
@@ -23,7 +25,7 @@ function compactSchemaValue(value) {
   if (!value || typeof value !== 'object') return value;
   const compact = {};
   for (const [key, item] of Object.entries(value)) {
-    if (key === 'description') continue;
+    if (key === 'description' || key === '_meta') continue;
     compact[key] = compactSchemaValue(item);
   }
   return compact;

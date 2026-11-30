@@ -49,7 +49,8 @@ test('local eager catalog is deterministic, compact, and does not mutate full de
         required: ['path'],
         additionalProperties: false
       },
-      annotations: READ_ONLY
+      annotations: READ_ONLY,
+      _meta: { riskLevel: 'low', category: 'filesystem' }
     },
     {
       name: 'project_inspect',
@@ -64,6 +65,7 @@ test('local eager catalog is deterministic, compact, and does not mutate full de
   assert.deepEqual(selected.map(item => item.name), ['read_text_file']);
   assert.equal(selected[0].description, undefined);
   assert.equal(selected[0].inputSchema.properties.path.description, undefined);
+  assert.equal(selected[0]._meta, undefined);
   assert.deepEqual(selected[0].inputSchema.required, ['path']);
   assert.equal(selected[0].inputSchema.additionalProperties, false);
   assert.deepEqual(selected[0].annotations, READ_ONLY);
