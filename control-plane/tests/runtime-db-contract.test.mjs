@@ -22,10 +22,11 @@ test('runtime uses gateway.sqlite as the single authoritative state database', (
 });
 
 test('wrapper preserves account and activity session through MCP caller context and project/device routing', () => {
-  assert.match(wrapper, /function createProxyServer\(\{ era = 'legacy', accountId, activitySessionId, callerKey, callerCategory, callerSubject \}\)/);
-  assert.match(wrapper, /const callerContext = \{ accountId, activitySessionId, callerKey, callerCategory, callerSubject \};/);
-  assert.match(wrapper, /routeObservedToolCall\(request, observedRequestContext\(callerContext, extra\)\)/);
+  assert.match(wrapper, /function createProxyServer\(\{[^}]*\baccountId\b[^}]*\bactivitySessionId\b[^}]*\bcallerKey\b[^}]*\bcallerCategory\b[^}]*\bcallerSubject\b[^}]*\bprotocolRevision\b[^}]*\}\)/);
+  assert.match(wrapper, /const callerContext = \{[^}]*\baccountId\b[^}]*\bactivitySessionId\b[^}]*\bcallerKey\b[^}]*\bcallerCategory\b[^}]*\bcallerSubject\b[^}]*\bprotocolRevision\b[^}]*\};/);
+  assert.match(wrapper, /routeObservedToolCall\(request, observedRequestContext\(\{[\s\S]*?\.\.\.callerContext,[\s\S]*?protocolRevision:[\s\S]*?\}, extra\)\)/);
   assert.match(wrapper, /activitySessionId: req\.auth\?\.activitySessionId \|\| null/);
+  assert.match(wrapper, /protocolRevision: String\(req\.headers\['mcp-protocol-version'\] \|\| ''\)\.trim\(\) \|\| null/);
   assert.match(wrapper, /customToolContext\(context\)/);
   assert.match(wrapper, /deviceBroker\.listDevices\(\{ accountId: callerContext\.accountId \|\| null \}\)/);
 });
