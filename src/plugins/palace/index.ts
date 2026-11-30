@@ -1,4 +1,5 @@
 import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, existsSync, writeFileSync, renameSync } from 'node:fs';
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { basename, join, resolve, relative, sep, isAbsolute } from 'node:path';
 import { LogPalace } from '../../log-palace/store.js';
 import type { KnowledgeCard, KnowledgeEvidence, KnowledgePreview, PalaceOptions, PalaceProvider, InvokeContext, KnowledgeScope } from './types.js';
@@ -23,6 +24,7 @@ class Provider implements PalaceProvider {
   private stopping=false;
   private readonly indexBudget:Input;
   private readonly indexInterval:number;
+  private readonly cursorKey=randomBytes(32);
   constructor(private readonly options:PalaceOptions) {
     if(!options.deviceId||options.deviceId.length>256)throw new Error('DEVICE_ID_REQUIRED');
     this.catalog=new SourceCatalog(options);
@@ -123,6 +125,28 @@ class Provider implements PalaceProvider {
     const projectId=text(input.projectId,512);
     if(projectId && card.scope.visibility==='project' && card.scope.projectId!==projectId)throw new Error('KNOWLEDGE_SCOPE_MISMATCH');
   }
+  private listCursorContext(input:Input):string {
+    return canonical({
+      projectId:text(input.projectId,512),query:text(input.query,2048),kind:text(input.kind,64),
+      status:text(input.status,64),visibility:text(input.visibility,64),includeInactive:input.includeInactive===true
+    });
+  }
+  private encodeListCursor(id:string,input:Input):string {
+    const body='p1.'+Buffer.from(id,'utf8').toString('base64url')+'.'+hash(this.listCursorContext(input)).slice(0,32);
+    return body+'.'+createHmac('sha256',this.cursorKey).update(body).digest('base64url');
+  }
+  private decodeListCursor(token:string,input:Input):string {
+    const parts=token.split('.');
+    if(parts.length!==4||parts[0]!=='p1')throw new Error('INVALID_CURSOR');
+    const body=parts.slice(0,3).join('.'),expected=createHmac('sha256',this.cursorKey).update(body).digest();
+    let supplied:Buffer;try{supplied=Buffer.from(parts[3],'base64url');}catch{throw new Error('INVALID_CURSOR');}
+    if(supplied.toString('base64url')!==parts[3]||supplied.length!==expected.length||!timingSafeEqual(expected,supplied))
+      throw new Error('INVALID_CURSOR');
+    if(parts[2]!==hash(this.listCursorContext(input)).slice(0,32))throw new Error('INVALID_CURSOR');
+    let id:string;try{id=Buffer.from(parts[1],'base64url').toString('utf8');}catch{throw new Error('INVALID_CURSOR');}
+    if(!id||Buffer.byteLength(id,'utf8')>512)throw new Error('INVALID_CURSOR');
+    return id;
+  }
   private async dispatch(capability:string,input:Input,context:InvokeContext):Promise<unknown> {
     switch(capability){
       case 'knowledge.search':return this.search(input,false);
@@ -138,28 +162,31 @@ class Provider implements PalaceProvider {
     }
   }
   private search(input:Input,list:boolean):unknown {
-    const query=list?'':text(input.query,2048);
+    const contextQuery=text(input.query,2048),query=list?'':contextQuery;
     if(!list&&!query.trim())throw new Error('QUERY_REQUIRED');
     const limit=boundedInt(input.limit,8,1,50),maxBytes=boundedInt(input.maxBytes,8192,512,65536);
+    const cursor=list&&input.cursor!==undefined?this.decodeListCursor(text(input.cursor,2048),input):undefined;
     const common={query,projectId:text(input.projectId,512)||undefined,
       includeInactive:input.includeInactive===true,kind:text(input.kind,64)||undefined,status:text(input.status,64)||undefined,
-      cursor:list?text(input.cursor,512)||undefined:undefined};
+      cursor};
     const rows=list?this.db.query({...common,limit:limit+1}):this.db.search({...common,limit:0,query,resultLimit:limit,lookahead:true}).items;
     const items:KnowledgePreview[]=[];
     let truncated=rows.length>limit;
     for(const card of rows.slice(0,limit)){
       const item=preview(card);if(!list)item.match=matchedSnippet(card,query);
-      const proposal={items:[...items,item],total:rows.length,truncated,nextCursor:list?card.id:null};
+      const nextCursor=list?this.encodeListCursor(card.id,input):null;
+      const proposal={items:[...items,item],total:rows.length,truncated,nextCursor};
       if(Buffer.byteLength(JSON.stringify(proposal),'utf8')>maxBytes){truncated=true;break;}
       items.push(item);
     }
-    const response={items,total:rows.length,truncated,nextCursor:list&&truncated&&items.length?items[items.length-1].id:null};
+    const response={items,total:rows.length,truncated,nextCursor:list&&truncated&&items.length?this.encodeListCursor(items[items.length-1].id,input):null};
     if(Buffer.byteLength(JSON.stringify(response),'utf8')>maxBytes)throw new Error('BUDGET_TOO_SMALL');
     return response;
   }
   private read(input:Input):unknown {
     const maxBytes=boundedInt(input.maxBytes,65536,1024,256*1024);
     let card=this.card(this.id(input));this.checkScope(card,input);card=this.refresh(card);
+    if(input.includeInactive!==true)assertLive(card);
     const response:{card:KnowledgeCard;evidence?:Record<string,unknown>[]}={card};
     if(Buffer.byteLength(JSON.stringify(response),'utf8')>maxBytes)throw new Error('BUDGET_TOO_SMALL');
     if(input.evidence===true){
@@ -390,7 +417,9 @@ class Provider implements PalaceProvider {
       includeInactive:false},true) as {items:KnowledgePreview[];truncated:boolean;nextCursor:string|null}),
       activationPolicy:this.options.validationRunner?'configured':'candidate_only'};
     while(Buffer.byteLength(JSON.stringify(response),'utf8')>maxBytes&&response.items.length){
-      response.items.pop();response.truncated=true;response.nextCursor=response.items.length?response.items[response.items.length-1].id:null;
+      response.items.pop();response.truncated=true;
+      response.nextCursor=response.items.length?this.encodeListCursor(response.items[response.items.length-1].id,{...input,kind:'procedure',
+        status:input.includeCandidates===true?undefined:'validated',includeInactive:false}):null;
     }
     if(Buffer.byteLength(JSON.stringify(response),'utf8')>maxBytes)throw new Error('BUDGET_TOO_SMALL');
     return response;

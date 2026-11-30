@@ -21,7 +21,10 @@ const negatedIdentifiers=(query:string)=>new Set(
 );
 export function queryTerms(query:string):string[] {
   const raw=[...new Set(words(query))],meaningful=raw.filter(term=>!STOP.has(term));
-  return meaningful.length?meaningful:raw;
+  const base=meaningful.length?meaningful:raw;
+  const cjk=[...normalized(query).matchAll(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]{2,}/gu)]
+    .flatMap(match=>Array.from(match[0]).slice(0,-1).map((_,i)=>Array.from(match[0]).slice(i,i+2).join('')));
+  return [...new Set([...base,...cjk])];
 }
 function stem(term:string):string {
   if(term.length<5||term.includes('_'))return term;
@@ -37,8 +40,8 @@ export function rankCandidates(cards:KnowledgeCard[],query:string,limit:number):
   const excluded=negatedIdentifiers(query),positive=identifiers(query).filter(id=>!excluded.has(id));
   let rows=cards.map(card=>({
     card,
-    terms:new Set(words(card.summary+' '+card.body).map(stem)),
-    summary:new Set(words(card.summary).map(stem)),
+    terms:new Set(queryTerms(card.summary+' '+card.body).map(stem)),
+    summary:new Set(queryTerms(card.summary).map(stem)),
     summaryText:normalized(card.summary),
     identifiers:new Set(identifiers(card.summary+' '+card.body))
   }));

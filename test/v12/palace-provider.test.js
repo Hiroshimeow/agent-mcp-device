@@ -38,14 +38,14 @@ function tableCount(dataRoot,table) {
   const db=new DatabaseSync(join(dataRoot,'palace.sqlite'),{readOnly:true});
   try{return db.prepare('SELECT count(*) n FROM '+table).get().n;}finally{db.close();}
 }
-async function importCard(provider,id,summary,body) {
+async function importCard(provider,id,summary,body,options={}) {
   const originDeviceId='fixture-origin',recordHash=sha(body);
   const card={
-    id,version:1,contentHash:'',summary,body,status:'validated',
-    originDeviceId,servingDeviceId:'A',scope:{visibility:'account'},
+    id,version:options.version??1,contentHash:'',summary,body,status:options.status??'validated',
+    originDeviceId,servingDeviceId:'A',scope:options.projectId?{visibility:'project',projectId:options.projectId}:{visibility:'account'},
     evidence:[{id:'ev:'+id,originDeviceId,sourceId:'fixture:'+id,sourceRef:'fixture:'+id,recordHash,
       kind:'source_trace',sourceAvailable:true,observedAt:1}],
-    derivedFrom:[],provenance:[originDeviceId],updatedAt:1,lastVerifiedAt:1
+    derivedFrom:[],provenance:[originDeviceId],updatedAt:options.version??1,lastVerifiedAt:1
   };
   card.contentHash=cardHash(card);
   await provider.invoke('knowledge.import',{card});
@@ -77,6 +77,43 @@ test('public search maps NFC and NFD Vietnamese queries to the same raw body spa
   assert.ok(nfcMatch);assert.ok(nfdMatch);assert.deepEqual(nfdMatch,nfcMatch);
   assert.equal(Buffer.from(body,'utf8').subarray(...nfcMatch.spanUtf8).toString('utf8'),nfcMatch.text);
   assert.match(nfcMatch.text,/khóa dự phòng/u);
+});
+
+test('public search retrieves native Japanese no-space text with an exact raw span',async t=>{
+  const f=await fixture(t),p=await f.open();
+  const body='運用手順：青い鍵は東側の保管庫に置く。';
+  await importCard(p,'L-JA','運用手順',body,{projectId:'fixture-a'});
+  const response=await search(p,'青い鍵はどこにありますか',{projectId:'fixture-a',limit:5,maxBytes:65536});
+  assert.equal(response.items[0]?.id,'L-JA');
+  const match=response.items[0]?.match;assert.ok(match);
+  assert.match(match.text,/東側の保管庫/u);
+  assert.equal(Buffer.from(body,'utf8').subarray(...match.spanUtf8).toString('utf8'),match.text);
+});
+
+test('public read denies the current card after a higher withdrawn version is imported',async t=>{
+  const f=await fixture(t),p=await f.open(),body='delete fixture token';
+  await importCard(p,'delete-card','delete fixture token',body,{projectId:'fixture-a',version:1});
+  await p.invoke('knowledge.read',{id:'delete-card',projectId:'fixture-a'});
+  await importCard(p,'delete-card','delete fixture token',body,{projectId:'fixture-a',version:2,status:'withdrawn'});
+  await assert.rejects(p.invoke('knowledge.read',{id:'delete-card',projectId:'fixture-a'}),/EVIDENCE_NOT_CURRENT|KNOWLEDGE_NOT_FOUND/);
+  const historical=await p.invoke('knowledge.read',{id:'delete-card',projectId:'fixture-a',includeInactive:true});
+  assert.equal(historical.card.status,'withdrawn');
+});
+
+test('public list cursor is stable, tamper-evident and bound to query and principal',async t=>{
+  const f=await fixture(t),p=await f.open();
+  for(const id of ['page-001','page-002','page-003'])
+    await importCard(p,id,'fixture page token','fixture page token',{projectId:'fixture-a'});
+  const input={query:'fixture page token',projectId:'fixture-a',limit:1,maxBytes:65536};
+  const p1=await p.invoke('knowledge.list',input);
+  const p2=await p.invoke('knowledge.list',{...input,cursor:p1.nextCursor});
+  const p3=await p.invoke('knowledge.list',{...input,cursor:p2.nextCursor});
+  assert.deepEqual([...p1.items,...p2.items,...p3.items].map(x=>x.id),['page-001','page-002','page-003']);
+  assert.equal(p3.nextCursor,null);assert.equal(p3.truncated,false);
+  const tampered=p1.nextCursor.slice(0,-1)+(p1.nextCursor.endsWith('a')?'b':'a');
+  await assert.rejects(p.invoke('knowledge.list',{...input,cursor:tampered}),/INVALID_CURSOR/);
+  await assert.rejects(p.invoke('knowledge.list',{...input,query:'different query',cursor:p1.nextCursor}),/INVALID_CURSOR/);
+  await assert.rejects(p.invoke('knowledge.list',{...input,projectId:'fixture-b',cursor:p1.nextCursor}),/INVALID_CURSOR/);
 });
 
 test('runtime roots preserve bounded known-source discovery; explicit isolated roots stay narrow',()=>{
@@ -138,11 +175,11 @@ test('source rewrite, deletion and invalid UTF-8 are never presented as current 
   writeFileSync(path,'Error NEW_VERSION: use a different remedy; prior source was replaced and length increased.\n');
   await p.invoke('knowledge.ingest',{});
   assert.equal((await search(p,'SQLITE_BUSY')).items.length,0);
-  assert.equal((await p.invoke('knowledge.read',{ref:card.id})).card.status,'stale');
+  assert.equal((await p.invoke('knowledge.read',{ref:card.id,includeInactive:true})).card.status,'stale');
   const next=(await search(p,'NEW_VERSION')).items[0];assert.ok(next);
   rmSync(path);
   await p.invoke('knowledge.ingest',{});
-  assert.equal((await p.invoke('knowledge.read',{ref:next.id})).card.status,'stale');
+  assert.equal((await p.invoke('knowledge.read',{ref:next.id,includeInactive:true})).card.status,'stale');
   writeFileSync(path,Buffer.concat([Buffer.from('Error INVALID_UTF8 '),Buffer.from([255]),Buffer.from('\n')]));
   await p.invoke('knowledge.ingest',{});
   assert.equal((await search(p,'INVALID_UTF8')).items.length,0);
@@ -257,7 +294,7 @@ test('configured validator executes a real fixture and postcondition; correction
   const corrected=await p.invoke('knowledge.correct',{ref:source.id,body:'The retry claim was wrong for this version.',reason:'Fixture correction'});
   assert.ok(corrected.invalidated.includes(first.card.id));assert.ok(corrected.invalidated.includes(second.card.id));
   assert.equal((await p.invoke('knowledge.skills',{})).items.length,0);
-  assert.equal((await p.invoke('knowledge.read',{ref:second.card.id})).card.status,'withdrawn');
+  assert.equal((await p.invoke('knowledge.read',{ref:second.card.id,includeInactive:true})).card.status,'withdrawn');
   await assert.rejects(p.invoke('knowledge.skills',{action:'read',ref:first.card.id}),/SKILL_NOT_ACTIVE/);
   await assert.rejects(p.invoke('knowledge.skills',{action:'rollback',ref:first.card.id,version:first.card.version}),/CORRECTED_EVIDENCE/);
   assert.ok(tableCount(join(f.root,'data-A'),'versions')>tableCount(join(f.root,'data-A'),'cards'));
@@ -283,7 +320,7 @@ test('imported correction withdraws local derivatives and stale version cannot r
   const learned=await a.invoke('knowledge.learn',{summary:'Remote source candidate',steps:['Use selected knowledge'],evidenceRefs:[original.id]});
   const correction=await b.invoke('knowledge.correct',{ref:original.id,body:'Original advice superseded.',reason:'New version evidence'});
   await a.invoke('knowledge.import',{card:correction.card});
-  assert.equal((await a.invoke('knowledge.read',{ref:learned.card.id})).card.status,'withdrawn');
+  assert.equal((await a.invoke('knowledge.read',{ref:learned.card.id,includeInactive:true})).card.status,'withdrawn');
   await a.invoke('knowledge.import',{card:original});
   const fresh=await a.invoke('knowledge.stat',{ref:original.id});
   assert.equal(fresh.version,correction.card.version);assert.equal(fresh.contentHash,correction.card.contentHash);

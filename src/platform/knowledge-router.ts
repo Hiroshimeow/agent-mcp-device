@@ -156,7 +156,7 @@ export class KnowledgeRouter {
       if (known && value.version === known.version && (value.contentHash !== known.contentHash || value.status !== known.status)) throw new CapabilityError('KNOWLEDGE_REVISION_CONFLICT', 'Provider returned conflicting bytes for a known revision');
     };
     const fetchCard = async (device: KnowledgeDevice): Promise<void> => {
-      const result = unwrapKnowledgeResult(await this.transport.call(context.accountId, device.deviceId, 'knowledge.read', { ref: ref.id, projectId, evidence: input.evidence === true, maxBytes: Math.min(64 * 1024, Math.max(1024, input.maxBytes ?? 16 * 1024)) }));
+      const result = unwrapKnowledgeResult(await this.transport.call(context.accountId, device.deviceId, 'knowledge.read', { ref: ref.id, projectId, evidence: input.evidence === true, includeInactive: true, maxBytes: Math.min(64 * 1024, Math.max(1024, input.maxBytes ?? 16 * 1024)) }));
       if (!result.card || result.card.id !== ref.id || result.card.originDeviceId !== ref.origin) throw new CapabilityError('KNOWLEDGE_IDENTITY_MISMATCH', 'Provider returned a different knowledge identity');
       assertRevision(result.card);
       if (!this.allowed(result.card, device.deviceId, context, projectId)) throw new CapabilityError('ACCESS_DENIED', 'Knowledge scope does not permit this read');

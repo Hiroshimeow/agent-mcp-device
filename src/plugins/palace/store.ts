@@ -43,13 +43,15 @@ export interface PalaceQueryInput {
   limit:number;cursor?:string;visibility?:string;
 }
 export function queryPalaceCards(db:DatabaseSync,deviceId:string,input:PalaceQueryInput):KnowledgeCard[] {
-  const tokens=queryTerms(input.query??'');
-  if(tokens.length>24)throw new Error('QUERY_TOO_LARGE');
+  const rawQuery=input.query??'',tokens=queryTerms(rawQuery);
+  if(tokens.length>64)throw new Error('QUERY_TOO_LARGE');
+  const cjk=/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(rawQuery);
+  const ftsTokens=cjk?tokens.filter(token=>/[a-z0-9_]/i.test(token)):tokens;
   const args:(string|number)[]=[];
   let sql='SELECT c.json FROM cards c ';
-  if(tokens.length) {
+  if(ftsTokens.length) {
     sql+='JOIN card_fts ON card_fts.id=c.id WHERE card_fts MATCH ?';
-    args.push(tokens.map(x=>'"'+x.replace(/"/g,'""')+'"').join(' OR '));
+    args.push(ftsTokens.map(x=>'"'+x.replace(/"/g,'""')+'"').join(' OR '));
   } else sql+='WHERE 1=1';
   if(!input.includeInactive)sql+=" AND c.status NOT IN ('stale','superseded','withdrawn')";
   if(input.projectId) {sql+=" AND (c.project_id=? OR c.visibility='account')";args.push(input.projectId);}
@@ -61,7 +63,7 @@ export function queryPalaceCards(db:DatabaseSync,deviceId:string,input:PalaceQue
   // FTS relevance defines the candidate corpus; status is only a tie-breaker.
   // Otherwise a large validated set can evict the actually relevant observed
   // card before rankCandidates ever sees it.
-  sql+=tokens.length?" ORDER BY bm25(card_fts), CASE c.status WHEN 'validated' THEN 0 WHEN 'observed' THEN 1 ELSE 2 END,c.id":" ORDER BY c.id";
+  sql+=ftsTokens.length?" ORDER BY bm25(card_fts), CASE c.status WHEN 'validated' THEN 0 WHEN 'observed' THEN 1 ELSE 2 END,c.id":" ORDER BY c.id";
   sql+=' LIMIT ?';args.push(input.limit);
   return (db.prepare(sql).all(...args) as Row[]).map(row=>{
     const card=JSON.parse(String(row.json)) as KnowledgeCard;if(deviceId)card.servingDeviceId=deviceId;return card;

@@ -51,6 +51,6 @@ test('provider candidate catalogue excludes withdrawn procedures after correctio
   try{
     const candidates=await provider.invoke('knowledge.skills',{includeCandidates:true});
     assert.equal(candidates.items.some(item=>item.id===learned.card.id),false,'withdrawn procedures must not appear in the candidate catalogue');
-    assert.equal((await provider.invoke('knowledge.read',{id:learned.card.id})).card.status,'withdrawn','historical exact read remains auditable');
+    assert.equal((await provider.invoke('knowledge.read',{id:learned.card.id,includeInactive:true})).card.status,'withdrawn','historical exact read remains auditable');
   }finally{await provider.stop();}
 });

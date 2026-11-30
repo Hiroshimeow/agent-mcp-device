@@ -75,8 +75,8 @@ for(const mutation of ['rewrite','delete'])test('selected federation read revali
   const updated=await router.read(context,{ref:found.items[0].read_ref});
   assert.equal(updated.card.status,'stale');assert.ok(updated.card.version>first.card.version);
   assert.equal(updated.card.evidence[0].sourceAvailable,false);
-  assert.equal((await a.invoke('knowledge.read',{ref:first.card.id})).card.status,'stale');
-  assert.equal((await a.invoke('knowledge.read',{ref:dependent.card.id})).card.status,'withdrawn');
+  assert.equal((await a.invoke('knowledge.read',{ref:first.card.id,includeInactive:true})).card.status,'stale');
+  assert.equal((await a.invoke('knowledge.read',{ref:dependent.card.id,includeInactive:true})).card.status,'withdrawn');
   assert.equal(calls.slice(before).some(call=>call.capability==='knowledge.ingest'),false);
   assert.ok(calls.slice(before).some(call=>call.deviceId==='B'&&call.capability==='knowledge.stat'));
 });
