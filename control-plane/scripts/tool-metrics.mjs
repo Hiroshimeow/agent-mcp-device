@@ -11,6 +11,7 @@ export function buildToolMetric({
   args,
   result,
   durationMs,
+  startedAt = null,
   callerCategory = null,
   accountId = null,
   activitySessionId = null,
@@ -23,6 +24,7 @@ export function buildToolMetric({
   const success = !error && result?.isError !== true;
   return {
     timestamp: new Date().toISOString(),
+    startedAt: typeof startedAt === 'number' && Number.isFinite(startedAt) ? Math.max(0, Math.floor(startedAt)) : null,
     tool: String(toolName || 'unknown'),
     durationMs: Math.max(0, Number(durationMs) || 0),
     success,

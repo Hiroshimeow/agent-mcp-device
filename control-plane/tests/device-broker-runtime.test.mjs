@@ -75,6 +75,29 @@ async function createHarness(t) {
   return { broker, port };
 }
 
+test('AbortSignal cancellation clears pending broker state and ignores a late device result', async t => {
+  const { broker, port } = await createHarness(t);
+  const { ws } = await openDevice(port, { deviceId: 'runtime-abort' });
+  t.after(() => ws.close());
+  const controller = new AbortController();
+  const pending = broker.callDevice({
+    requestId: 'runtime-abort-request', deviceId: 'runtime-abort',
+    tool: 'ping', signal: controller.signal
+  });
+  const call = await nextMessage(ws);
+  assert.equal(call.type, 'tool_call');
+  controller.abort();
+  await assert.rejects(pending, error => error?.code === 'REQUEST_CANCELLED');
+  assert.deepEqual(broker.getActivitySnapshot().find(item => item.deviceId === 'runtime-abort')?.inFlight, 0);
+  ws.send(JSON.stringify({
+    protocol_version: 1, type: 'tool_result', request_id: call.request_id,
+    device_id: 'runtime-abort', connection_epoch: call.connection_epoch,
+    timestamp: Date.now(), payload: { ok: true }
+  }));
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(broker.getActivitySnapshot().find(item => item.deviceId === 'runtime-abort')?.lastOutcome, 'cancelled');
+});
+
 test('runtime readiness is independent from transport and legacy absence stays callable', async t => {
   const { broker, port } = await createHarness(t);
 

@@ -1306,7 +1306,8 @@ export function createDeviceBroker(options = {}) {
     timeoutMs = requestTimeoutMs,
     expectedConnectionEpoch,
     expectedExecutionRuntimeGeneration,
-    includeDispatchContext = false
+    includeDispatchContext = false,
+    signal = null
   }) {
     const device = devices.get(String(deviceId || ''));
     if (device?.online && !refreshAuthorization(device)) {
@@ -1354,6 +1355,27 @@ export function createDeviceBroker(options = {}) {
     const requestBytes = Buffer.byteLength(JSON.stringify({ ...wireMessage, protocol_version: wireVersion }), 'utf8');
     return await new Promise((resolve, reject) => {
       let entry = null;
+      let settled = false;
+      const cleanup = () => {
+        if (entry?.timer) clearTimeout(entry.timer);
+        if (signal?.removeEventListener) signal.removeEventListener('abort', onAbort);
+      };
+      const settleReject = error => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(error);
+      };
+      const onAbort = () => {
+        if (entry && pending.get(requestId) === entry) {
+          pending.delete(requestId);
+          if (pendingByWireRequestId.get(wireRequestId) === entry) pendingByWireRequestId.delete(wireRequestId);
+          noteActivityFinished(device.deviceId, tool, 'cancelled');
+        }
+        settleReject(deviceBrokerError('Device request was cancelled by the MCP client.', 'REQUEST_CANCELLED', 'ambiguous'));
+      };
+      if (signal?.aborted) { onAbort(); return; }
+      if (signal?.addEventListener) signal.addEventListener('abort', onAbort, { once: true });
       const dispatch = () => {
         const current = devices.get(device.deviceId);
         if (current !== device || !device.online || device.revoked ||
@@ -1384,7 +1406,7 @@ export function createDeviceBroker(options = {}) {
           executionRuntimeGeneration: dispatchRuntimeGeneration
         };
         entry = {
-          requestId, wireRequestId, resolve, reject, timer: null,
+          requestId, wireRequestId, resolve: value => { if (!settled) { settled = true; cleanup(); resolve(value); } }, reject: error => settleReject(error), timer: null,
           deviceId: device.deviceId, connectionEpoch: device.connectionEpoch,
           executionRuntimeGeneration: dispatchRuntimeGeneration,
           includeDispatchContext: includeDispatchContext === true,
@@ -1397,7 +1419,7 @@ export function createDeviceBroker(options = {}) {
           if (pendingByWireRequestId.get(wireRequestId) === entry) pendingByWireRequestId.delete(wireRequestId);
           usageStore?.recordToolFailed(device.deviceId, 0, 'DEVICE_REQUEST_TIMEOUT');
           noteActivityFinished(device.deviceId, tool, 'timeout');
-          entry.reject(deviceBrokerError(`Device request ${requestId} timed out; it was not replayed.`, 'DEVICE_REQUEST_TIMEOUT', 'ambiguous'));
+          settleReject(deviceBrokerError(`Device request ${requestId} timed out; it was not replayed.`, 'DEVICE_REQUEST_TIMEOUT', 'ambiguous'));
         }, timeoutMs);
         entry.timer = timer;
         timer.unref?.();
@@ -1412,7 +1434,7 @@ export function createDeviceBroker(options = {}) {
           usageStore?.recordToolFailed(device.deviceId, 0, 'DEVICE_SEND_ERROR');
           noteActivityFinished(device.deviceId, tool, 'send_error');
           const ambiguous = deviceBrokerError(String(error?.message || error), String(error?.code || 'DEVICE_SEND_ERROR'), 'ambiguous');
-          entry.reject(ambiguous);
+          settleReject(ambiguous);
         });
       };
       try {
@@ -1436,7 +1458,7 @@ export function createDeviceBroker(options = {}) {
         if (durableAuth && /authorization changed|revoked|stale/i.test(String(error?.message || ''))) {
           invalidateAuthorization(device, { revoked: false, reason: 'Device authorization changed', closeCode: 4005 });
         }
-        reject(error);
+        settleReject(error);
       }
     });
   }

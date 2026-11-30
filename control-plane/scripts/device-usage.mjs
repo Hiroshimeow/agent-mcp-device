@@ -158,7 +158,23 @@ export function createDeviceUsageStore({ dbPath, now = () => Date.now() } = {}) 
       last_seen_at INTEGER NOT NULL,
       ended_at INTEGER
     );
-    CREATE INDEX IF NOT EXISTS activity_sessions_account_idx ON activity_sessions(account_id, started_at DESC);
+    CREATE INDEX IF NOT EXISTS activity_sessions_account_idx ON activity_sessions(account_id, started_at DESC, activity_session_id DESC);
+    CREATE TABLE IF NOT EXISTS session_tool_activity (
+      call_id INTEGER PRIMARY KEY AUTOINCREMENT,
+      account_id TEXT NOT NULL,
+      activity_session_id TEXT NOT NULL,
+      mcp_session_id TEXT,
+      request_id TEXT,
+      tool TEXT NOT NULL,
+      device_id TEXT,
+      started_at INTEGER NOT NULL,
+      finished_at INTEGER,
+      outcome TEXT NOT NULL CHECK(outcome IN ('pending','success','error','timeout','interrupted'))
+    );
+    CREATE INDEX IF NOT EXISTS session_tool_activity_owner_idx
+      ON session_tool_activity(account_id, activity_session_id, call_id DESC);
+    CREATE INDEX IF NOT EXISTS session_tool_activity_device_idx
+      ON session_tool_activity(account_id, device_id, started_at DESC);
     CREATE TABLE IF NOT EXISTS catalog_events (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       event_at INTEGER NOT NULL,
@@ -192,6 +208,20 @@ export function createDeviceUsageStore({ dbPath, now = () => Date.now() } = {}) 
   const activityColumns = db.prepare('PRAGMA table_info(activity_sessions)').all();
   if (!activityColumns.some(column => column.name === 'display_name')) {
     db.exec('ALTER TABLE activity_sessions ADD COLUMN display_name TEXT');
+  }
+  const toolColumns = db.prepare('PRAGMA table_info(tool_call_events)').all();
+  if (!toolColumns.some(column => column.name === 'started_at')) {
+    db.exec('ALTER TABLE tool_call_events ADD COLUMN started_at INTEGER');
+  }
+  // Pending calls cannot survive a Gateway process restart.
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare("UPDATE session_tool_activity SET outcome = 'interrupted', finished_at = ? WHERE outcome = 'pending'").run(Number(now()));
+    db.exec("DELETE FROM session_tool_activity WHERE outcome != 'pending' AND call_id NOT IN (SELECT call_id FROM session_tool_activity AS recent WHERE recent.account_id = session_tool_activity.account_id AND recent.activity_session_id = session_tool_activity.activity_session_id AND recent.outcome != 'pending' ORDER BY recent.call_id DESC LIMIT 20)");
+    db.exec('COMMIT');
+  } catch (error) {
+    try { db.exec('ROLLBACK'); } catch {}
+    throw error;
   }
 
   const devicesTablePresent = Boolean(db.prepare(`
@@ -246,8 +276,8 @@ export function createDeviceUsageStore({ dbPath, now = () => Date.now() } = {}) 
   const insertToolCall = db.prepare(`
     INSERT INTO tool_call_events (
       event_at, account_id, activity_session_id, device_id, tool, duration_ms, status, error_code,
-      input_bytes, output_bytes, truncated, spill, caller_category, upstream
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      input_bytes, output_bytes, truncated, spill, caller_category, upstream, started_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
   const insertSkillLoad = db.prepare(`
     INSERT INTO skill_load_events (
@@ -260,6 +290,14 @@ export function createDeviceUsageStore({ dbPath, now = () => Date.now() } = {}) 
     VALUES (?, ?, ?, ?, ?, NULL)
   `);
   const getActivity = db.prepare('SELECT * FROM activity_sessions WHERE activity_session_id = ?');
+  const insertSessionCall = db.prepare("INSERT INTO session_tool_activity (account_id, activity_session_id, mcp_session_id, request_id, tool, device_id, started_at, outcome) SELECT ?, ?, ?, ?, ?, ?, ?, 'pending' WHERE EXISTS (SELECT 1 FROM activity_sessions WHERE activity_session_id = ? AND account_id = ? AND ended_at IS NULL)");
+  const sessionCalls = db.prepare('SELECT * FROM session_tool_activity WHERE account_id = ? AND activity_session_id = ? ORDER BY call_id DESC LIMIT 20');
+  const sessionLastToolAt = db.prepare('SELECT MAX(started_at) AS last_tool_at FROM session_tool_activity WHERE account_id = ? AND activity_session_id = ?');
+  const sessionActiveCount = db.prepare("SELECT COUNT(*) AS count FROM session_tool_activity WHERE account_id = ? AND activity_session_id = ? AND outcome = 'pending'");
+  const sessionCallCounts = db.prepare("SELECT mcp_session_id, SUM(CASE WHEN outcome = 'pending' THEN 1 ELSE 0 END) AS active_count, MAX(call_id) AS latest FROM session_tool_activity WHERE account_id = ? AND activity_session_id = ? GROUP BY mcp_session_id ORDER BY latest DESC LIMIT 20");
+  const finishSessionCall = db.prepare("UPDATE session_tool_activity SET outcome = ?, finished_at = ? WHERE call_id = ? AND account_id = ? AND activity_session_id = ? AND outcome = 'pending' AND EXISTS (SELECT 1 FROM activity_sessions WHERE activity_session_id = ? AND account_id = ? AND ended_at IS NULL)");
+  const interruptSessionCalls = db.prepare("UPDATE session_tool_activity SET outcome = 'interrupted', finished_at = ? WHERE account_id = ? AND activity_session_id = ? AND outcome = 'pending'");
+  const trimSessionCalls = db.prepare("DELETE FROM session_tool_activity WHERE account_id = ? AND activity_session_id = ? AND outcome != 'pending' AND call_id NOT IN (SELECT call_id FROM session_tool_activity WHERE account_id = ? AND activity_session_id = ? AND outcome != 'pending' ORDER BY call_id DESC LIMIT 20)");
   const touchActivity = db.prepare(`
     UPDATE activity_sessions SET last_seen_at = ?
     WHERE activity_session_id = ? AND account_id = ? AND ended_at IS NULL
@@ -279,6 +317,25 @@ export function createDeviceUsageStore({ dbPath, now = () => Date.now() } = {}) 
   const listActiveActivities = db.prepare(`
     SELECT * FROM activity_sessions WHERE account_id = ? AND ended_at IS NULL
     ORDER BY started_at DESC, activity_session_id DESC LIMIT ?
+  `);
+  const countActivityPage = db.prepare(`
+    SELECT COUNT(*) AS total FROM activity_sessions AS a
+    WHERE a.account_id = ? AND a.ended_at IS NULL
+      AND (? = '' OR lower(COALESCE(a.client_id, '') || ' ' || COALESCE(a.display_name, '') || ' ' || a.activity_session_id) LIKE ?)
+      AND (? = '' OR EXISTS (SELECT 1 FROM session_tool_activity AS s WHERE s.account_id=a.account_id AND s.activity_session_id=a.activity_session_id AND s.device_id=?)
+        OR EXISTS (SELECT 1 FROM tool_call_events AS e WHERE e.account_id=a.account_id AND e.activity_session_id=a.activity_session_id AND e.device_id=?))
+      AND (? = 'all' OR (? = 'active' AND EXISTS (SELECT 1 FROM session_tool_activity AS s WHERE s.account_id=a.account_id AND s.activity_session_id=a.activity_session_id AND s.outcome='pending'))
+        OR (? = 'idle' AND NOT EXISTS (SELECT 1 FROM session_tool_activity AS s WHERE s.account_id=a.account_id AND s.activity_session_id=a.activity_session_id AND s.outcome='pending')))
+  `);
+  const selectActivityPage = db.prepare(`
+    SELECT a.* FROM activity_sessions AS a
+    WHERE a.account_id = ? AND a.ended_at IS NULL
+      AND (? = '' OR lower(COALESCE(a.client_id, '') || ' ' || COALESCE(a.display_name, '') || ' ' || a.activity_session_id) LIKE ?)
+      AND (? = '' OR EXISTS (SELECT 1 FROM session_tool_activity AS s WHERE s.account_id=a.account_id AND s.activity_session_id=a.activity_session_id AND s.device_id=?)
+        OR EXISTS (SELECT 1 FROM tool_call_events AS e WHERE e.account_id=a.account_id AND e.activity_session_id=a.activity_session_id AND e.device_id=?))
+      AND (? = 'all' OR (? = 'active' AND EXISTS (SELECT 1 FROM session_tool_activity AS s WHERE s.account_id=a.account_id AND s.activity_session_id=a.activity_session_id AND s.outcome='pending'))
+        OR (? = 'idle' AND NOT EXISTS (SELECT 1 FROM session_tool_activity AS s WHERE s.account_id=a.account_id AND s.activity_session_id=a.activity_session_id AND s.outcome='pending')))
+    ORDER BY a.started_at DESC, a.activity_session_id DESC LIMIT ? OFFSET ?
   `);
   const insertCatalog = db.prepare(`
     INSERT INTO catalog_events (event_at, account_id, activity_session_id, tool_count, schema_bytes, estimated_tokens, estimation_method)
@@ -317,15 +374,24 @@ export function createDeviceUsageStore({ dbPath, now = () => Date.now() } = {}) 
     GROUP BY tool ORDER BY calls DESC, tool ASC LIMIT 10
   `);
   const deviceUsageForAccount = db.prepare(`
-    SELECT device_id, COUNT(*) AS tool_calls,
-      MAX(event_at) AS last_seen_at,
-      COALESCE(SUM(CASE WHEN status='success' THEN 1 ELSE 0 END),0) AS succeeded,
-      COALESCE(SUM(CASE WHEN status='error' THEN 1 ELSE 0 END),0) AS failed,
-      COALESCE(SUM(input_bytes),0) AS input_bytes,
-      COALESCE(SUM(output_bytes),0) AS output_bytes
-    FROM tool_call_events
-    WHERE account_id = ? AND device_id IS NOT NULL AND event_at >= ?
-    GROUP BY device_id ORDER BY device_id ASC
+    WITH invocations AS (
+      SELECT device_id, MAX(COALESCE(started_at, event_at)) AS invoked_at FROM tool_call_events
+      WHERE account_id = ? AND device_id IS NOT NULL AND COALESCE(started_at, event_at) >= ? GROUP BY device_id
+      UNION ALL
+      SELECT device_id, MAX(started_at) FROM session_tool_activity
+      WHERE account_id = ? AND device_id IS NOT NULL AND started_at >= ? GROUP BY device_id
+    ), latest AS (SELECT device_id, MAX(invoked_at) AS last_seen_at FROM invocations GROUP BY device_id), totals AS (
+      SELECT device_id, COUNT(*) AS tool_calls,
+        COALESCE(SUM(CASE WHEN status='success' THEN 1 ELSE 0 END),0) AS succeeded,
+        COALESCE(SUM(CASE WHEN status='error' THEN 1 ELSE 0 END),0) AS failed,
+        COALESCE(SUM(input_bytes),0) AS input_bytes, COALESCE(SUM(output_bytes),0) AS output_bytes
+      FROM tool_call_events WHERE account_id = ? AND device_id IS NOT NULL AND event_at >= ? GROUP BY device_id
+    ), qualifying AS (SELECT device_id FROM latest UNION SELECT device_id FROM totals)
+    SELECT qualifying.device_id, latest.last_seen_at, COALESCE(totals.tool_calls,0) AS tool_calls,
+      COALESCE(totals.succeeded,0) AS succeeded, COALESCE(totals.failed,0) AS failed,
+      COALESCE(totals.input_bytes,0) AS input_bytes, COALESCE(totals.output_bytes,0) AS output_bytes
+    FROM qualifying LEFT JOIN latest ON latest.device_id=qualifying.device_id
+      LEFT JOIN totals ON totals.device_id=qualifying.device_id ORDER BY qualifying.device_id ASC
   `);
   const deviceToolUsageForAccount = db.prepare(`
     SELECT tool, COUNT(*) AS calls,
@@ -424,10 +490,11 @@ export function createDeviceUsageStore({ dbPath, now = () => Date.now() } = {}) 
     const errorCode = success ? null : boundedText(metric.errorCode || metric.error || 'TOOL_ERROR', 64);
     const inputBytes = bytes(metric.inputBytes);
     const outputBytes = bytes(metric.outputBytes);
+    const startedAt = timestampMs(metric.startedAt, () => eventAt);
     insertToolCall.run(
       eventAt, accountId, activitySessionId, deviceId, tool, duration(metric.durationMs), success ? 'success' : 'error', errorCode,
       inputBytes, outputBytes, metric.truncated ? 1 : 0, metric.spill ? 1 : 0,
-      boundedText(metric.callerCategory, 32), boundedText(metric.upstream, 128)
+      boundedText(metric.callerCategory, 32), boundedText(metric.upstream, 128), startedAt
     );
     const skillName = tool === 'load_skill' ? boundedText(metric.skillName, 128) : null;
     if (skillName) {
@@ -454,6 +521,33 @@ export function createDeviceUsageStore({ dbPath, now = () => Date.now() } = {}) 
     return rowToActivity(getActivity.get(id));
   }
 
+  function startSessionToolCall({ accountId, activitySessionId, mcpSessionId = null, requestId = null, tool, deviceId = null, startedAt } = {}) {
+    const owner = boundedText(accountId, 128, { required: true });
+    const id = boundedText(activitySessionId, 128, { required: true });
+    const target = deviceId ? normalizeDeviceId(deviceId) : null;
+    const result = insertSessionCall.run(owner, id, boundedText(mcpSessionId, 128), requestId == null ? null : boundedText(String(requestId), 128), boundedText(tool, 128, { required: true }), target, timestampMs(startedAt, now), id, owner);
+    if (Number(result.changes) !== 1) return null;
+    const callId = Number(result.lastInsertRowid);
+    trimSessionCalls.run(owner, id, owner, id);
+    return { callId, accountId: owner, activitySessionId: id };
+  }
+  function finishSessionToolCall(handle, { success = false, timeout = false, interrupted = false } = {}) {
+    if (!handle || !Number.isInteger(handle.callId) || !handle.accountId || !handle.activitySessionId) return false;
+    const outcome = interrupted ? 'interrupted' : timeout ? 'timeout' : success ? 'success' : 'error';
+    const result = finishSessionCall.run(outcome, Number(now()), handle.callId, handle.accountId, handle.activitySessionId, handle.activitySessionId, handle.accountId);
+    if (Number(result.changes) !== 1) return false;
+    trimSessionCalls.run(handle.accountId, handle.activitySessionId, handle.accountId, handle.activitySessionId);
+    return true;
+  }
+  function getSessionToolActivity(accountId, activitySessionId) {
+    const owner = boundedText(accountId, 128, { required: true });
+    const id = boundedText(activitySessionId, 128, { required: true });
+    const principal = getActivity.get(id);
+    const visible = principal?.account_id === owner && principal.ended_at === null;
+    const rows = visible ? sessionCalls.all(owner, id) : [];
+    const last = visible ? sessionLastToolAt.get(owner, id).last_tool_at : null;
+    return { activeCount: visible ? Number(sessionActiveCount.get(owner, id).count) : 0, lastToolAt: last == null ? null : Number(last), sessions: visible ? sessionCallCounts.all(owner, id).map(row => ({mcpSessionId:row.mcp_session_id,activeCount:Number(row.active_count)})) : [], calls: rows.map(row => ({callId:Number(row.call_id),mcpSessionId:row.mcp_session_id,requestId:row.request_id,tool:row.tool,deviceId:row.device_id,startedAt:Number(row.started_at),finishedAt:row.finished_at == null ? null : Number(row.finished_at),outcome:row.outcome})), detailLimit:20 };
+  }
   function touchActivitySession({ activitySessionId, accountId } = {}) {
     const id = boundedText(activitySessionId, 128, { required: true });
     const owner = boundedText(accountId, 128, { required: true });
@@ -471,7 +565,15 @@ export function createDeviceUsageStore({ dbPath, now = () => Date.now() } = {}) 
     if (!current || current.account_id !== owner) throw new Error('Activity session not found for this account.');
     if (current.ended_at === null) {
       const time = Number(now());
-      endActivity.run(time, time, id, owner);
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        endActivity.run(time, time, id, owner);
+        interruptSessionCalls.run(time, owner, id);
+        db.exec('COMMIT');
+      } catch (error) {
+        try { db.exec('ROLLBACK'); } catch {}
+        throw error;
+      }
     }
     return rowToActivity(getActivity.get(id));
   }
@@ -491,6 +593,21 @@ export function createDeviceUsageStore({ dbPath, now = () => Date.now() } = {}) 
     const boundedLimit = Math.max(1, Math.min(200, Number.isInteger(Number(limit)) ? Number(limit) : 50));
     const statement = activeOnly ? listActiveActivities : listActivities;
     return statement.all(owner, boundedLimit).map(rowToActivity);
+  }
+
+  function listActivitySessionsPage(accountId, { page = 1, pageSize = 50, query = '', activity = 'all', deviceId = '' } = {}) {
+    const owner = boundedText(accountId, 128, { required: true });
+    const search = String(query || '').trim().slice(0, 128).toLowerCase();
+    const pattern = search ? '%' + search + '%' : '';
+    const device = String(deviceId || '').trim().slice(0, 64);
+    const status = ['all', 'active', 'idle'].includes(activity) ? activity : 'all';
+    const size = Math.max(1, Math.min(100, Number.isInteger(Number(pageSize)) ? Number(pageSize) : 50));
+    const total = Number(countActivityPage.get(owner, pattern, pattern, device, device, device, status, status, status).total);
+    const pageCount = Math.max(1, Math.ceil(total / size));
+    const currentPage = Math.max(1, Math.min(pageCount, Number.isInteger(Number(page)) ? Number(page) : 1));
+    const offset = (currentPage - 1) * size;
+    const items = selectActivityPage.all(owner, pattern, pattern, device, device, device, status, status, status, size, offset).map(rowToActivity);
+    return { items, total, page: currentPage, pageSize: size, pageCount, query: search, activity: status, deviceId: device };
   }
 
   function recordCatalogList({ accountId = null, activitySessionId = null, toolCount = 0, schemaBytes = 0, estimatedTokens, estimationMethod = TOKEN_ESTIMATION_METHOD } = {}) {
@@ -530,7 +647,7 @@ export function createDeviceUsageStore({ dbPath, now = () => Date.now() } = {}) 
   function getDeviceUsageForAccount(accountId, { since = 0 } = {}) {
     const owner = boundedText(accountId, 128, { required: true });
     const from = sinceMs(since);
-    return deviceUsageForAccount.all(owner, from).map(row => {
+    return deviceUsageForAccount.all(owner, from, owner, from, owner, from).map(row => {
       const inputBytes = Number(row.input_bytes);
       const outputBytes = Number(row.output_bytes);
       return {
@@ -638,6 +755,10 @@ export function createDeviceUsageStore({ dbPath, now = () => Date.now() } = {}) 
     recordToolFailed,
     touch,
     recordToolCall,
+    startSessionToolCall,
+    finishSessionToolCall,
+    getSessionToolActivity,
+    listActivitySessionsPage,
     openActivitySession,
     touchActivitySession,
     endActivitySession,

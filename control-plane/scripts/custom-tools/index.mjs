@@ -42,7 +42,8 @@ function skillCatalog(args = {}, context = {}) {
       name: skill.name,
       description: skill.description,
       uri: skill.uri,
-      revision: skill.skillRevision
+      revision: skill.skillRevision,
+      resources: skill.resources
     }))
   };
 }

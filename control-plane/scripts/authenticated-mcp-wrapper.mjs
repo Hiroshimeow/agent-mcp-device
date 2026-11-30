@@ -34,6 +34,7 @@ import {
 } from './auth-session.mjs';
 import { createOAuthAuthorizationServerRouter } from './oauth-authorization-server.mjs';
 import { buildToolMetric, createToolMetricsRecorder } from './tool-metrics.mjs';
+import { observedRequestContext, runObservedToolCall } from './observed-tool-call.mjs';
 import { createRemoteProcessSessionRegistry } from './remote-process-sessions.mjs';
 import { normalizeRemoteFilesystemResult } from './remote-tool-result.mjs';
 import { createDeviceBroker } from './device-broker.mjs';
@@ -236,7 +237,11 @@ const deviceAccessPolicy = createDeviceAccessPolicy({
   profile: runtimeProfile.name
 });
 
-const skillRegistry = createSkillRegistry({ directory: options.skillRoot || path.join(assetRoot, 'scripts', 'skills') });
+const skillRegistry = options.skillRegistry || createSkillRegistry({ directory: options.skillRoot || path.join(assetRoot, 'scripts', 'skills') });
+// Hash static skill resources once during controlled runtime initialization. Subsequent
+// catalog/list requests reuse the in-memory digest cache and read metadata only.
+try { skillRegistry.snapshot(); }
+catch (error) { if (error?.code !== 'skill_root_unavailable') throw error; }
 
 async function broadcastCatalogChanges(changes = {}) {
   const tasks = [];
@@ -324,7 +329,7 @@ async function listMergedTools() {
     tools.push(shellExecuteToolMeta());
     tools.push(...listProcessTools());
   }
-  tools.push(...[...contextTools.values()].map(entry => entry.tool));
+  tools.push(...[...contextTools.values()].filter(entry => entry.tool.name !== 'local_wiki').map(entry => entry.tool));
   tools.push(...[...extraTools.values()].map(entry => entry.tool));
   tools.push(...await externalMcpManager.listAllToolsUnfiltered());
   return tools.filter(tool => shouldExposeToolForProfile(tool, runtimeProfile));
@@ -433,6 +438,7 @@ async function callRemoteDevice({
     const brokerResult = await deviceBroker.callDevice({
       requestId,
       accountId: context.accountId || null,
+      signal: context.signal || null,
       deviceId,
       tool,
       arguments: brokerArguments,
@@ -485,6 +491,7 @@ async function routeToolCall(request, context = {}) {
     const validation = extension.validate(args);
     if (!validation.valid) throw new Error('Invalid arguments for ' + toolName + ': ' + validation.errorMessage);
     const trustedContext = Object.freeze({
+      ...customToolContext(context),
       ...context,
       sessionId: context.activitySessionId || context.callerKey,
       listDevices: () => deviceBroker.listDevices({ accountId: context.accountId }),
@@ -633,43 +640,23 @@ async function routeObservedToolCall(request, context) {
   const args = request.params?.arguments || {};
   const deviceId = metricDeviceId(toolName, args, context);
   const skillName = metricSkillName(toolName, args);
-  const startedAt = Date.now();
   console.log(`[tool-call:start] ${toolName}`);
+  const startedAt = Date.now();
   try {
-    const result = await routeToolCall(request, context);
+    const result = await runObservedToolCall({
+      request, context, usageStore: deviceUsageStore,
+      toolName, args, deviceId, skillName,
+      upstream: externalMcpManager.isExternalToolName(toolName) ? 'external-mcp' : null,
+      dispatch: routeToolCall,
+      buildMetric: buildToolMetric,
+      recordMetric: recordToolUsage
+    });
     const durationMs = Date.now() - startedAt;
     console.log(`[tool-call:finish] ${toolName} durationMs=${durationMs}`);
     if (durationMs > slowToolThresholdMs) console.log(`[tool-call:slow] ${toolName} durationMs=${durationMs}`);
-    const metric = buildToolMetric({
-      toolName,
-      args,
-      result,
-      durationMs,
-      callerCategory: context?.callerCategory,
-      accountId: context?.accountId,
-      activitySessionId: context?.activitySessionId,
-      deviceId,
-      skillName,
-      upstream: externalMcpManager.isExternalToolName(toolName) ? 'external-mcp' : null
-    });
-    recordToolUsage(metric, startedAt);
     return result;
   } catch (error) {
-    const durationMs = Date.now() - startedAt;
-    console.log(`[tool-call:error] ${toolName} durationMs=${durationMs}`);
-    const metric = buildToolMetric({
-      toolName,
-      args,
-      durationMs,
-      callerCategory: context?.callerCategory,
-      accountId: context?.accountId,
-      activitySessionId: context?.activitySessionId,
-      deviceId,
-      skillName,
-      upstream: externalMcpManager.isExternalToolName(toolName) ? 'external-mcp' : null,
-      error
-    });
-    recordToolUsage(metric, startedAt);
+    console.log(`[tool-call:error] ${toolName} durationMs=${Date.now() - startedAt}`);
     throw error;
   }
 }
@@ -732,8 +719,8 @@ function createProxyServer({ era = 'legacy', accountId, activitySessionId, calle
     });
     return { tools };
   });
-  server.setRequestHandler('tools/call', request => routeObservedToolCall(request, { accountId, activitySessionId, callerKey, callerCategory, callerSubject }));
   const callerContext = { accountId, activitySessionId, callerKey, callerCategory, callerSubject };
+  server.setRequestHandler('tools/call', (request, extra = {}) => routeObservedToolCall(request, observedRequestContext(callerContext, extra)));
   server.setRequestHandler('resources/list', async () => {
     const context = currentResourceContext(callerContext);
     return { resources: [...listRepoResources(context), ...await externalMcpManager.listResources()] };

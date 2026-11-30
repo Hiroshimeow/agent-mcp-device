@@ -56,6 +56,32 @@ test('device inventory pagination is stable, bounded, and reports truncation', (
   );
 });
 
+test('P02 H03 enumerates exactly eight owned synthetic devices at page size three and selects fixture-g6', () => {
+  const inventory = Array.from({ length: 8 }, (_, index) => ({
+    deviceId: 'fixture-' + ['a','b','c','d','e','f','g6','h'][index],
+    online: index !== 7, revoked: false, pathStyle: index === 6 ? 'windows' : 'posix',
+    platform: index === 6 ? 'win32' : 'linux', capabilities: ['read_text_file']
+  }));
+  const ids = [];
+  let cursor;
+  let pageNumber = 0;
+  do {
+    const page = paginateDeviceInventory(inventory, { limit: 3, ...(cursor ? { cursor } : {}) });
+    ids.push(...page.devices.map(device => device.device_id));
+    cursor = page.nextCursor;
+    pageNumber += 1;
+    assert.ok(pageNumber <= 3);
+    assert.equal(page.total, 8);
+    assert.equal(page.devices.length, pageNumber < 3 ? 3 : 2);
+  } while (cursor);
+  assert.deepEqual(ids, ['fixture-a','fixture-b','fixture-c','fixture-d','fixture-e','fixture-f','fixture-g6','fixture-h']);
+  assert.equal(new Set(ids).size, 8);
+  const selected = paginateDeviceInventory(inventory, { limit: 3, path_hint: 'C:\\Users\\fixture\\project' });
+  assert.equal(selected.selected_device_id, 'fixture-g6');
+  assert.equal(selected.devices.length, 3);
+  assert.equal(selected.devices.some(device => device.device_id === 'fixture-g6'), false);
+  assert.deepEqual(Object.keys(selected.devices[0]).sort(), ['account','agent_version','arch','capabilities','connected_at','connection_epoch','device_id','device_name','hostname','last_seen_at','online','path_style','platform','revoked','schema','usage'].sort());
+});
 test('revoked legacy entries never reach list_devices output or totals', () => {
   const page = paginateDeviceInventory([
     { deviceId: 'active', online: true, revoked: false, capabilities: [] },

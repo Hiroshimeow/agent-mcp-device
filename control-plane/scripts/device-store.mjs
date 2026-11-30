@@ -237,12 +237,55 @@ export function createDeviceStore({ dbPath, now = () => new Date().toISOString()
       ['device_pairings', 'DELETE FROM device_pairings WHERE device_id = ?'],
       ['device_usage', 'DELETE FROM device_usage WHERE device_id = ?'],
       ['tool_call_events', 'DELETE FROM tool_call_events WHERE device_id = ?'],
+      ['session_tool_activity', 'DELETE FROM session_tool_activity WHERE device_id = ?'],
       ['device_status_events', 'DELETE FROM device_status_events WHERE device_id = ?']
     ];
     let began = false;
     try {
       db.exec('BEGIN IMMEDIATE');
       began = true;
+      // A session can have both legacy tool_call_events and newer
+      // session_tool_activity rows. Forget its identity only when it has target
+      // device history in either source and no retained other-device/NULL history
+      // in either source. Match account ownership as well as session ID.
+      if (tableExistsStatement.get('activity_sessions')) {
+        const targetSources = [];
+        const retainedChecks = [];
+        const parameters = [];
+        if (tableExistsStatement.get('session_tool_activity')) {
+          targetSources.push('SELECT activity_session_id, account_id FROM session_tool_activity WHERE device_id = ? AND activity_session_id IS NOT NULL');
+          parameters.push(normalizedId);
+          retainedChecks.push(`NOT EXISTS (
+            SELECT 1 FROM session_tool_activity AS retained
+            WHERE retained.activity_session_id = activity_sessions.activity_session_id
+              AND retained.account_id = activity_sessions.account_id
+              AND (retained.device_id IS NULL OR retained.device_id != ?)
+          )`);
+        }
+        if (tableExistsStatement.get('tool_call_events')) {
+          targetSources.push('SELECT activity_session_id, account_id FROM tool_call_events WHERE device_id = ? AND activity_session_id IS NOT NULL');
+          parameters.push(normalizedId);
+          retainedChecks.push(`NOT EXISTS (
+            SELECT 1 FROM tool_call_events AS retained
+            WHERE retained.activity_session_id = activity_sessions.activity_session_id
+              AND retained.account_id = activity_sessions.account_id
+              AND (retained.device_id IS NULL OR retained.device_id != ?)
+          )`);
+        }
+        if (targetSources.length) {
+          if (tableExistsStatement.get('session_tool_activity')) parameters.push(normalizedId);
+          if (tableExistsStatement.get('tool_call_events')) parameters.push(normalizedId);
+          db.prepare(`
+            DELETE FROM activity_sessions
+            WHERE EXISTS (
+              SELECT 1 FROM (${targetSources.join(' UNION ')}) AS target
+              WHERE target.activity_session_id = activity_sessions.activity_session_id
+                AND target.account_id = activity_sessions.account_id
+            )
+            AND ${retainedChecks.join('\n            AND ')}
+          `).run(...parameters);
+        }
+      }
       for (const [table, sql] of deletes) {
         if (tableExistsStatement.get(table)) db.prepare(sql).run(normalizedId);
       }

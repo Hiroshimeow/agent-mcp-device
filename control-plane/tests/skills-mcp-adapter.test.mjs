@@ -85,6 +85,10 @@ test('skills/list returns stable entries, full frontmatter, complete manifest, c
   assert.equal(first.skills[0].body, undefined);
   assert.equal(first.skills[0].frontmatter.metadata.index, '0');
   assert.equal(first.skills[0].resources.length, 3);
+  const deferredBody = first.skills[0].resources.find(resource => resource.uri.endsWith('/SKILL.md'));
+  assert.match(deferredBody.digest, /^sha256:/);
+  assert.equal(deferredBody.changeToken, undefined);
+  assert.ok(first.skills.flatMap(skill => skill.resources).every(resource => /^sha256:[a-f0-9]{64}$/.test(resource.digest) && Number.isInteger(resource.size)));
 
   const second = (await rpc(handler, 'skills/list', { cursor: first.nextCursor }, 2)).result;
   assert.equal(second.skills.length, 1);
@@ -98,6 +102,10 @@ test('skills/get returns one point-in-time entry and unknown URIs use invalid-pa
   assert.equal(known.skill.uri, 'skill://skills/probe/SKILL.md');
   assert.equal(known.skill.body, undefined);
   assert.equal(known.skill.resources.length, 3);
+  const deferredBody = known.skill.resources.find(resource => resource.uri.endsWith('/SKILL.md'));
+  assert.match(deferredBody.digest, /^sha256:/);
+  assert.equal(deferredBody.changeToken, undefined);
+  assert.ok(known.skill.resources.every(resource => /^sha256:[a-f0-9]{64}$/.test(resource.digest) && Number.isInteger(resource.size)));
 
   const unknown = await rpc(handler, 'skills/get', { uri: 'skill://skills/missing/SKILL.md' }, 2);
   assert.equal(unknown.error.code, -32602);

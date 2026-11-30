@@ -160,6 +160,170 @@ test('resource count and total-byte limits are enforced', () => {
   assert.throws(() => createSkillRegistry({ directory: byteRoot }).list(), /served bytes exceed/);
 });
 
+test('metadata snapshot defers SKILL.md digest to changeToken and selected read returns SHA256', () => {
+  const root = tempRoot();
+  const dir = writeSkill(root, 'deferred-skill');
+  const registry = createSkillRegistry({ directory: root });
+  const metadata = registry.snapshot().skills[0];
+  const body = metadata.resources.find(resource => resource.uri.endsWith('/SKILL.md'));
+  assert.match(body.digest, /^sha256:/);
+  assert.equal(body.changeToken, undefined);
+  const loaded = registry.getByName('deferred-skill');
+  const loadedBody = loaded.resources.find(resource => resource.uri.endsWith('/SKILL.md'));
+  assert.match(loadedBody.digest, /^sha256:/);
+  assert.equal(loadedBody.changeToken, undefined);
+  const resource = registry.readResource(body.uri);
+  assert.match(resource.digest, /^sha256:/);
+});
+
+test('selected skill load rejects same-size mutation during descriptor read', () => {
+  const root = tempRoot();
+  const dir = writeSkill(root, 'race-skill', { body: 'Body version one.' });
+  const file = path.join(dir, 'SKILL.md');
+  const registry = createSkillRegistry({ directory: root });
+  const metadata = registry.snapshot();
+  const inode = fs.statSync(file).ino;
+  const originalReadFileSync = fs.readFileSync;
+  let mutated = false;
+  fs.readFileSync = function (target, ...args) {
+    const bytes = originalReadFileSync.call(this, target, ...args);
+    if (!mutated && typeof target === 'number' && fs.fstatSync(target).ino === inode) {
+      mutated = true;
+      const current = originalReadFileSync.call(this, file);
+      fs.writeFileSync(file, current.toString('utf8').replace('version one', 'version two'));
+    }
+    return bytes;
+  };
+  try {
+    assert.throws(() => registry.getByName('race-skill'), /changed during read/);
+    assert.equal(mutated, true);
+    assert.equal(metadata.skills[0].name, 'race-skill');
+  } finally { fs.readFileSync = originalReadFileSync; }
+});
+test('selected resource read rejects same-size mutation during descriptor read', () => {
+  const root = tempRoot();
+  const dir = writeSkill(root, 'resource-race-skill');
+  const file = path.join(dir, 'references', 'note.md');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, 'note version one');
+  const registry = createSkillRegistry({ directory: root });
+  const uri = 'skill://skills/resource-race-skill/references/note.md';
+  const inode = fs.statSync(file).ino;
+  const originalReadFileSync = fs.readFileSync;
+  let mutated = false;
+  fs.readFileSync = function (target, ...args) {
+    const bytes = originalReadFileSync.call(this, target, ...args);
+    if (!mutated && typeof target === 'number' && fs.fstatSync(target).ino === inode) {
+      mutated = true;
+      fs.writeFileSync(file, 'note version two');
+    }
+    return bytes;
+  };
+  try {
+    assert.throws(() => registry.readResource(uri), /changed during read/);
+    assert.equal(mutated, true);
+  } finally { fs.readFileSync = originalReadFileSync; }
+});
+test('catalog scan reads supporting resources through stable descriptors and rejects same-size mutation', () => {
+  const root = tempRoot();
+  const dir = writeSkill(root, 'scan-race-skill');
+  const file = path.join(dir, 'references', 'note.md');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, 'scan version one');
+  const inode = fs.statSync(file).ino;
+  const originalReadFileSync = fs.readFileSync;
+  let mutated = false;
+  fs.readFileSync = function (target, ...args) {
+    const bytes = originalReadFileSync.call(this, target, ...args);
+    if (!mutated && typeof target === 'number' && fs.fstatSync(target).ino === inode) {
+      mutated = true;
+      fs.writeFileSync(file, 'scan version two');
+    }
+    return bytes;
+  };
+  try {
+    assert.throws(() => createSkillRegistry({ directory: root }).snapshot(), /changed during read/);
+    assert.equal(mutated, true);
+  } finally { fs.readFileSync = originalReadFileSync; }
+});
+
+test('catalog scan rejects a supporting-resource path swapped to a symlink before open', t => {
+  const root = tempRoot();
+  const dir = writeSkill(root, 'scan-symlink-skill');
+  const file = path.join(dir, 'references', 'note.md');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, 'safe resource');
+  const target = path.join(dir, 'target.md');
+  fs.writeFileSync(target, 'other resource');
+  const probe = path.join(dir, 'symlink-probe');
+  try { fs.symlinkSync(target, probe, 'file'); fs.unlinkSync(probe); }
+  catch (error) { if (['EPERM', 'EACCES', 'ENOTSUP'].includes(error.code)) { t.skip('platform does not permit symlink creation'); return; } throw error; }
+  const originalOpenSync = fs.openSync;
+  let swapped = false;
+  fs.openSync = function (targetPath, ...args) {
+    if (!swapped && String(targetPath) === file) {
+      fs.unlinkSync(file);
+      fs.symlinkSync(target, file, 'file');
+      swapped = true;
+    }
+    return originalOpenSync.call(this, targetPath, ...args);
+  };
+  try {
+    assert.throws(() => createSkillRegistry({ directory: root }).snapshot(), /changed while opening|could not be opened safely/);
+    assert.equal(swapped, true);
+  } finally { fs.openSync = originalOpenSync; }
+});
+test('catalog and resource reads reject nested directory junction or symlink swaps outside skill root', t => {
+  const root = tempRoot();
+  const dir = writeSkill(root, 'nested-swap-skill');
+  const refs = path.join(dir, 'refs');
+  fs.mkdirSync(refs);
+  fs.writeFileSync(path.join(refs, 'secret.txt'), 'inside');
+  const outside = tempRoot('skill-outside-');
+  fs.writeFileSync(path.join(outside, 'synthetic-secret.txt'), 'OUTSIDE-SYNTHETIC-ONLY');
+  const original = path.join(dir, 'refs-original');
+  const originalReaddir = fs.readdirSync;
+  let swapped = false;
+  fs.readdirSync = function (target, ...args) {
+    const entries = originalReaddir.call(this, target, ...args);
+    if (!swapped && String(target) === dir) {
+      fs.renameSync(refs, original);
+      try { fs.symlinkSync(outside, refs, process.platform === 'win32' ? 'junction' : 'dir'); }
+      catch (error) {
+        fs.renameSync(original, refs);
+        if (['EPERM', 'EACCES', 'ENOTSUP', 'EOPNOTSUPP'].includes(error.code)) {
+          fs.readdirSync = originalReaddir;
+          t.skip('platform does not permit directory symlink/junction creation');
+          return entries;
+        }
+        throw error;
+      }
+      swapped = true;
+    }
+    return entries;
+  };
+  try {
+    const registry = createSkillRegistry({ directory: root });
+    assert.throws(() => registry.snapshot(), /directory|symlink|changed|outside/i);
+    assert.throws(() => registry.readResource('skill://skills/nested-swap-skill/refs/synthetic-secret.txt'), /directory|symlink|changed|outside/i);
+    assert.equal(swapped, true);
+  } finally {
+    fs.readdirSync = originalReaddir;
+    try { fs.rmSync(refs, { recursive: true, force: true }); } catch {}
+    if (fs.existsSync(original)) fs.renameSync(original, refs);
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(outside, { recursive: true, force: true });
+  }
+});
+test('catalog and selected load preserve the same skill revision', () => {
+  const root = tempRoot();
+  writeSkill(root, 'revision-skill');
+  const registry = createSkillRegistry({ directory: root });
+  const catalog = registry.snapshot().skills.find(skill => skill.name === 'revision-skill');
+  const loaded = registry.getByName('revision-skill');
+  assert.equal(loaded.skillRevision, catalog.skillRevision);
+  assert.match(loaded.resources.find(resource => resource.uri.endsWith('/SKILL.md')).digest, /^sha256:/);
+});
 test('hot add/edit/resource add-remove/delete changes snapshots without registry recreation', () => {
   const root = tempRoot();
   const registry = createSkillRegistry({ directory: root });

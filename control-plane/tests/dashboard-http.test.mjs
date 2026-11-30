@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { generateKeyPairSync } from 'node:crypto';
+import { createHash, generateKeyPairSync } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -14,15 +14,69 @@ import { createDeviceBroker } from '../scripts/device-broker.mjs';
 import { createDeviceStore } from '../scripts/device-store.mjs';
 import { createDeviceUsageStore } from '../scripts/device-usage.mjs';
 
+const DASHBOARD_BASE_TIME = 1795908756420;
+const DASHBOARD_TOOLS = ['read_text_file', 'shell_execute', 'start_process'];
+
+function frozenDashboardSeed(count = 1000) {
+  return Array.from({ length: count }, (_, index) => ({
+    account: index % 2 === 0 ? 'A' : 'B',
+    agent: null,
+    device: 'd' + (index % 8),
+    id: 'session-' + String(index).padStart(4, '0'),
+    invoked_at: DASHBOARD_BASE_TIME - index * 1000,
+    pending: index % 5 === 0,
+    tool: DASHBOARD_TOOLS[index % DASHBOARD_TOOLS.length]
+  }));
+}
+
+function seedFrozenDashboardSessions(f, rows, clientPrefix) {
+  for (const row of rows) {
+    const accountId = row.account === 'A' ? f.alice.accountId : f.bob.accountId;
+    f.setUsageNow(row.invoked_at);
+    f.usageStore.openActivitySession({
+      activitySessionId: row.id, accountId, clientId: clientPrefix + '-' + row.id
+    });
+    if (row.pending) f.usageStore.startSessionToolCall({
+      accountId, activitySessionId: row.id, tool: row.tool,
+      deviceId: row.device, startedAt: row.invoked_at
+    });
+  }
+}
+
+function frozenDashboardSeedHash(rows) {
+  const canonical = rows.map(row => Object.fromEntries(Object.keys(row).sort().map(key => [key, row[key]])));
+  return createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
+}
+
 function publicKeyPem() {
   return generateKeyPairSync('ed25519').publicKey.export({ type: 'spki', format: 'pem' }).toString();
+}
+
+function sessionIdsFromDashboard(html) {
+  const ids = [];
+  const token = '<td class="session-client">';
+  let cursor = 0;
+  while ((cursor = html.indexOf(token, cursor)) >= 0) {
+    const next = html.indexOf(token, cursor + token.length);
+    const section = html.slice(cursor, next < 0 ? html.length : next);
+    const marker = '<small>OAuth session</small><code>';
+    const start = section.indexOf(marker);
+    if (start >= 0) {
+      const valueStart = start + marker.length;
+      const end = section.indexOf('</code>', valueStart);
+      if (end >= 0) ids.push(section.slice(valueStart, end));
+    }
+    cursor += token.length;
+  }
+  return ids;
 }
 
 async function fixture() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hcu-dashboard-'));
   const dbPath = path.join(dir, 'gateway.sqlite');
   const accountStore = createAccountStore({ dbPath });
-  const usageStore = createDeviceUsageStore({ dbPath });
+  let usageNow = Date.now();
+  const usageStore = createDeviceUsageStore({ dbPath, now: () => usageNow });
   const deviceStore = createDeviceStore({ dbPath });
   const alice = accountStore.createAccount({ email: 'alice@example.com', password: 'alice-password' });
   const bob = accountStore.createAccount({ email: 'bob@example.com', password: 'bob-password' });
@@ -118,6 +172,7 @@ async function fixture() {
   return {
     dir, dbPath, accountStore, usageStore, deviceStore, oauthState, broker, server, base,
     alice, bob, admin,
+    setUsageNow: value => { usageNow = value; },
     aliceCookie: `hcu_account_session=${encodeURIComponent(aliceBrowser.sessionId)}`,
     bobCookie: `hcu_account_session=${encodeURIComponent(bobBrowser.sessionId)}`,
     adminCookie: `hcu_account_session=${encodeURIComponent(adminBrowser.sessionId)}`,
@@ -212,10 +267,15 @@ test('dashboard is user-only, account-isolated, compact, and labels token values
     assert.match(html, />2<\/span> active/);
     assert.match(html, /ChatGPT/);
     assert.match(html, /Pi Coding Agent/);
-    assert.match(html, /<th>OAuth client<\/th>[\s\S]*?<th>Started<\/th>[\s\S]*?<th>Last seen<\/th>[\s\S]*?<th>Client session<\/th>[\s\S]*?<th>State<\/th>/);
+    assert.match(html, /<th>OAuth application \/ session<\/th>[\s\S]*?<th>Agent<\/th>[\s\S]*?<th>Activity<\/th>[\s\S]*?<th>Last invocation<\/th>[\s\S]*?<th>Recent calls<\/th>[\s\S]*?<th>State<\/th>/);
+    assert.match(html, /Agent:<\/strong> UNKNOWN/);
+    assert.match(html, /OAuth application/);
+    assert.match(html, /Active calls:<\/strong> 0/);
     assert.match(html, /ChatGPT[\s\S]*?<div class="session-devices">[\s\S]*?(?:Alice Workstation[\s\S]*?Alice Laptop|Alice Laptop[\s\S]*?Alice Workstation)[\s\S]*?alice-activity/);
     assert.match(html, /Pi Coding Agent[\s\S]*?No device activity yet[\s\S]*?alice-idle-client/i);
     assert.match(html, /session-device/);
+    assert.match(html, /Search client ID or session/);
+    assert.match(html, /Agent:<\/strong> UNKNOWN/);
     assert.match(html, /session-devices\{display:flex;flex-wrap:wrap/);
     assert.doesNotMatch(html, /chatgpt-alice/);
     assert.match(html, /Disconnect client session/i);
@@ -287,6 +347,244 @@ test('dashboard live state returns account-scoped fragments without a page reloa
     assert.match(state.devices, /Alice Workstation/);
     assert.match(state.sessions, /ChatGPT/);
     assert.doesNotMatch(JSON.stringify(state), /Bob Secret Workstation|bob-device|bob-activity/);
+  } finally { await f.close(); }
+});
+
+test('dashboard session pagination is stable, account-scoped, and hides unresolved device identifiers', async () => {
+  const f = await fixture();
+  try {
+    for (let index = 0; index < 1000; index += 1) {
+      const sessionId = 'scale-session-' + String(index).padStart(3, '0');
+      f.usageStore.openActivitySession({
+        activitySessionId: sessionId, accountId: f.alice.accountId,
+        clientId: 'scale-client-' + String(index).padStart(3, '0')
+      });
+      if (index % 5 === 0) {
+        f.usageStore.startSessionToolCall({
+          accountId: f.alice.accountId, activitySessionId: sessionId,
+          requestId: 'request-' + index, mcpSessionId: 'mcp-scale',
+          tool: 'read_text_file', deviceId: 'foreign-device-id', startedAt: Date.now() - index
+        });
+      }
+    }
+    const first = await fetch(f.base + '/dashboard?session_page=1', { headers: { cookie: f.aliceCookie } });
+    const firstHtml = await first.text();
+    assert.equal(first.status, 200);
+    assert.match(firstHtml, /of 1,002 active sessions/);
+    assert.match(firstHtml, /scale-session-999/);
+    assert.doesNotMatch(firstHtml, /foreign-device-id/);
+    assert.match(firstHtml, /Unavailable or unpaired device/);
+
+    const middle = await (await fetch(f.base + '/dashboard?session_page=20', { headers: { cookie: f.aliceCookie } })).text();
+    const last = await (await fetch(f.base + '/dashboard?session_page=41', { headers: { cookie: f.aliceCookie } })).text();
+    assert.match(middle, /page 20 \/ 41/);
+    assert.match(last, /page 41 \/ 41/);
+    assert.doesNotMatch(last, /scale-session-999/);
+    assert.match(firstHtml, /Agent:<\/strong> UNKNOWN/);
+    assert.match(firstHtml, /Search client ID or session/);
+
+    const filtered = await (await fetch(f.base + '/dashboard?session_query=scale-client-001', { headers: { cookie: f.aliceCookie } })).text();
+    assert.match(filtered, /of 1 active sessions/);
+    assert.match(filtered, /scale-session-001/);
+    assert.doesNotMatch(filtered, /scale-session-002/);
+
+    const bob = await (await fetch(f.base + '/dashboard', { headers: { cookie: f.bobCookie } })).text();
+    assert.doesNotMatch(bob, /scale-session-|scale-client-/);
+  } finally { await f.close(); }
+});
+
+test('dashboard D03 never promotes a caller-claimed agent label and D04 counts all pending calls beyond detail cap', async () => {
+  const f = await fixture();
+  try {
+    const sessionId = 'd04-pending-session';
+    f.usageStore.openActivitySession({ activitySessionId: sessionId, accountId: f.alice.accountId, clientId: 'claimed-agent' });
+    for (let index = 0; index < 25; index += 1) {
+      f.usageStore.startSessionToolCall({
+        accountId: f.alice.accountId, activitySessionId: sessionId,
+        requestId: 'd04-request-' + index, tool: 'read_text_file', deviceId: 'alice-device',
+        startedAt: 1795908756420 + index
+      });
+    }
+    const html = await (await fetch(f.base + '/dashboard?session_query=d04-pending-session', { headers: { cookie: f.aliceCookie } })).text();
+    assert.match(html, /<strong>Agent:<\/strong> UNKNOWN/);
+    assert.doesNotMatch(html, /<th>Agent<\/th><td>claimed-agent/);
+    assert.match(html, /Active calls:<\/strong> 25/);
+    assert.match(html, /Recent detail: 20 \/ 20/);
+    assert.equal((html.match(/<td>pending<small>MCP unknown/g) || []).length, 20);
+  } finally { await f.close(); }
+});
+test('dashboard D02 traverses all 1000 manifest sessions with exact 200/800 activity totals', async () => {
+  const f = await fixture();
+  try {
+    const rows = frozenDashboardSeed();
+    assert.equal(frozenDashboardSeedHash(rows), '86fe51e43b864f4cd0b8b631b8ed83955f0398f2abc12427f7100ceb238d0eba');
+    seedFrozenDashboardSessions(f, rows, 'd02');
+    const seen = [];
+    for (const [cookie, account] of [[f.aliceCookie, 'A'], [f.bobCookie, 'B']]) {
+      const expected = rows.filter(row => row.account === account).map(row => row.id);
+      const accountSeen = [];
+      for (let page = 1; page <= 20; page += 1) {
+        const html = await (await fetch(f.base + '/dashboard?session_query=d02-session-&session_page=' + page, { headers: { cookie } })).text();
+        const ids = sessionIdsFromDashboard(html);
+        assert.equal(ids.length, 25, account + ' page ' + page + ' row count');
+        assert.deepEqual(ids, expected.slice((page - 1) * 25, page * 25), account + ' page ' + page + ' IDs');
+        accountSeen.push(...ids);
+      }
+      assert.equal(accountSeen.length, 500);
+      assert.equal(new Set(accountSeen).size, 500);
+      seen.push(...accountSeen);
+      const active = await (await fetch(f.base + '/dashboard?session_query=d02-session-&session_activity=active', { headers: { cookie } })).text();
+      assert.match(active, /of 100 active sessions/);
+      const idle = await (await fetch(f.base + '/dashboard?session_query=d02-session-&session_activity=idle', { headers: { cookie } })).text();
+      assert.match(idle, /of 400 active sessions/);
+    }
+    assert.equal(seen.length, 1000);
+    assert.equal(new Set(seen).size, 1000);
+    assert.deepEqual([...seen].sort(), rows.map(row => row.id).sort());
+  } finally { await f.close(); }
+});
+test('dashboard D07 paginates 500 sessions per account without cross-account rows', async () => {
+  const f = await fixture();
+  try {
+    const rows = frozenDashboardSeed();
+    assert.equal(frozenDashboardSeedHash(rows), '86fe51e43b864f4cd0b8b631b8ed83955f0398f2abc12427f7100ceb238d0eba');
+    seedFrozenDashboardSessions(f, rows, 'd07');
+    for (const [cookie, account] of [[f.aliceCookie, 'A'], [f.bobCookie, 'B']]) {
+      const expected = rows.filter(row => row.account === account).map(row => row.id);
+      const seen = [];
+      for (let page = 1; page <= 30; page += 1) {
+        const html = await (await fetch(f.base + '/dashboard?session_page_size=17&session_query=d07-session-&session_page=' + page, { headers: { cookie } })).text();
+        const ids = sessionIdsFromDashboard(html);
+        assert.equal(ids.length, page === 30 ? 7 : 17, account + ' page ' + page);
+        assert.deepEqual(ids, expected.slice((page - 1) * 17, page * 17), account + ' page ' + page + ' IDs');
+        seen.push(...ids);
+      }
+      assert.equal(seen.length, 500);
+      assert.equal(new Set(seen).size, 500);
+      assert.deepEqual(seen, expected);
+      const foreignPrefix = account === 'A' ? 'session-0001' : 'session-0000';
+      const foreign = await (await fetch(f.base + '/dashboard?session_query=' + foreignPrefix, { headers: { cookie } })).text();
+      assert.equal(sessionIdsFromDashboard(foreign).length, 0);
+    }
+  } finally { await f.close(); }
+});
+
+test('dashboard D07 frozen account-A-only fixture traverses all 500 IDs at page size 17', async () => {
+  const f = await fixture();
+  try {
+    const allRows = frozenDashboardSeed();
+    assert.equal(frozenDashboardSeedHash(allRows), '86fe51e43b864f4cd0b8b631b8ed83955f0398f2abc12427f7100ceb238d0eba');
+    const rows = allRows.filter(row => row.account === 'A');
+    assert.equal(rows.length, 500);
+    seedFrozenDashboardSessions(f, rows, 'd07-a-only');
+    const expected = rows.map(row => row.id);
+    const seen = [];
+    for (let page = 1; page <= 30; page += 1) {
+      const html = await (await fetch(f.base + '/dashboard?session_page_size=17&session_query=d07-a-only-session-&session_page=' + page, { headers: { cookie: f.aliceCookie } })).text();
+      const ids = sessionIdsFromDashboard(html);
+      assert.equal(ids.length, page === 30 ? 7 : 17, 'page ' + page + ' row count');
+      assert.deepEqual(ids, expected.slice((page - 1) * 17, page * 17), 'page ' + page + ' exact IDs');
+      seen.push(...ids);
+    }
+    assert.equal(seen.length, 500);
+    assert.equal(new Set(seen).size, 500);
+    assert.deepEqual(seen, expected);
+    const bob = await (await fetch(f.base + '/dashboard?session_query=d07-a-only-session-', { headers: { cookie: f.bobCookie } })).text();
+    assert.equal(sessionIdsFromDashboard(bob).length, 0);
+  } finally { await f.close(); }
+});
+test('dashboard D09 returns exact active account-A d0 session IDs', async () => {
+  const f = await fixture();
+  try {
+    const rows = frozenDashboardSeed();
+    assert.equal(frozenDashboardSeedHash(rows), '86fe51e43b864f4cd0b8b631b8ed83955f0398f2abc12427f7100ceb238d0eba');
+    seedFrozenDashboardSessions(f, rows, 'd09');
+    const html = await (await fetch(f.base + '/dashboard?session_query=d09-session-&session_activity=active&session_device=d0', { headers: { cookie: f.aliceCookie } })).text();
+    assert.match(html, /of 25 active sessions/);
+    const ids = sessionIdsFromDashboard(html);
+    assert.deepEqual(ids, rows.filter(row => row.account === 'A' && row.device === 'd0' && row.pending).map(row => row.id));
+    assert.equal(new Set(ids).size, 25);
+    assert.deepEqual(ids, ['session-0000','session-0040','session-0080','session-0120','session-0160','session-0200','session-0240','session-0280','session-0320','session-0360','session-0400','session-0440','session-0480','session-0520','session-0560','session-0600','session-0640','session-0680','session-0720','session-0760','session-0800','session-0840','session-0880','session-0920','session-0960']);
+  } finally { await f.close(); }
+});
+test('dashboard traverses every page of a 120-session fixture and applies activity/device filters', async () => {
+  const f = await fixture();
+  try {
+    for (let index = 0; index < 120; index += 1) {
+      const sessionId = 'scale120-session-' + String(index).padStart(3, '0');
+      f.usageStore.openActivitySession({ activitySessionId: sessionId, accountId: f.alice.accountId, clientId: 'scale120-client-' + index });
+      if (index % 5 === 0) f.usageStore.startSessionToolCall({
+        accountId: f.alice.accountId, activitySessionId: sessionId,
+        tool: 'read_text_file', deviceId: 'alice-device', startedAt: 1795908756420 - index * 1000
+      });
+    }
+    const seen = [];
+    const expectedIds = Array.from({ length: 120 }, (_, i) => 'scale120-session-' + String(i).padStart(3, '0')).reverse();
+    for (let page = 1; page <= 5; page += 1) {
+      const html = await (await fetch(f.base + '/dashboard?session_query=scale120-client-&session_page=' + page, { headers: { cookie: f.aliceCookie } })).text();
+      const pageIds = sessionIdsFromDashboard(html);
+      const expectedPage = expectedIds.slice((page - 1) * 25, page * 25);
+      assert.equal(pageIds.length, expectedPage.length, 'outer session row count on page ' + page);
+      assert.deepEqual(pageIds, expectedPage, 'outer session row IDs on page ' + page);
+      assert.equal(new Set(pageIds).size, pageIds.length);
+      seen.push(...pageIds);
+    }
+    assert.equal(seen.length, 120);
+    assert.equal(new Set(seen).size, 120);
+    assert.deepEqual([...seen].sort(), [...expectedIds].sort());
+    const active = await (await fetch(f.base + '/dashboard?session_page_size=25&session_query=scale120-client-&session_activity=active', { headers: { cookie: f.aliceCookie } })).text();
+    assert.match(active, /of 24 active sessions/);
+    const idle = await (await fetch(f.base + '/dashboard?session_query=scale120-client-&session_activity=idle', { headers: { cookie: f.aliceCookie } })).text();
+    assert.match(idle, /of 96 active sessions/);
+    const byDevice = await (await fetch(f.base + '/dashboard?session_query=scale120-client-&session_device=alice-device', { headers: { cookie: f.aliceCookie } })).text();
+    assert.match(byDevice, /of 24 active sessions/);
+    const clamped = await (await fetch(f.base + '/dashboard?session_query=scale120-client-&session_page=999', { headers: { cookie: f.aliceCookie } })).text();
+    assert.match(clamped, /page 5 \/ 5/);
+    const state = await (await fetch(f.base + '/dashboard/state?session_query=scale120-client-&session_activity=active&session_page=3', { headers: { cookie: f.aliceCookie } })).json();
+    assert.match(state.sessions, /of 24 active sessions/);
+    assert.match(state.sessions, /page 1 \/ 1/);
+  } finally { await f.close(); }
+});
+
+test('dashboard D08 escapes exact frozen script label without execution', async () => {
+  const f = await fixture();
+  try {
+    const label = '<script>fixture</script>';
+    f.usageStore.startSessionToolCall({
+      accountId: f.alice.accountId, activitySessionId: 'alice-activity',
+      requestId: label, mcpSessionId: 'mcp-xss', tool: label,
+      deviceId: 'foreign-xss-device', startedAt: Date.now()
+    });
+    const html = await (await fetch(f.base + '/dashboard', { headers: { cookie: f.aliceCookie } })).text();
+    assert.ok(html.includes('&lt;script&gt;fixture&lt;/script&gt;'));
+    assert.equal(html.includes('<script>fixture</script>'), false);
+    assert.doesNotMatch(html, /foreign-xss-device/);
+  } finally { await f.close(); }
+});
+
+test('dashboard escapes device names in session and call details', async () => {
+  const f = await fixture();
+  try {
+    f.deviceStore.updateMetadata({ deviceId: 'alice-device', deviceName: '<img src=x onerror=alert(3)>' });
+    f.usageStore.startSessionToolCall({ accountId: f.alice.accountId, activitySessionId: 'alice-activity', tool: 'read_text_file', deviceId: 'alice-device', startedAt: Date.now() });
+    const html = await (await fetch(f.base + '/dashboard', { headers: { cookie: f.aliceCookie } })).text();
+    assert.doesNotMatch(html, /<img src=x onerror=alert\(3\)>/);
+    assert.match(html, /&lt;img src=x onerror=alert\(3\)&gt;/);
+  } finally { await f.close(); }
+});
+
+test('dashboard escapes OAuth display names and client metadata', async () => {
+  const f = await fixture();
+  try {
+    f.usageStore.renameActivitySession({
+      activitySessionId: 'alice-activity', accountId: f.alice.accountId,
+      displayName: '<img src=x onerror=alert(1)>'
+    });
+    f.oauthState.setClient({ client_id: 'pi-alice', client_name: '<script>alert(2)</script>' });
+    const html = await (await fetch(f.base + '/dashboard', { headers: { cookie: f.aliceCookie } })).text();
+    assert.doesNotMatch(html, /<img src=x onerror|<script>alert\(2\)<\/script>/);
+    assert.match(html, /&lt;img src=x onerror=alert\(1\)&gt;/);
+    assert.match(html, /&lt;script&gt;alert\(2\)&lt;\/script&gt;/);
   } finally { await f.close(); }
 });
 

@@ -155,15 +155,54 @@ function renderRecentErrors(items) {
   return `${main}<details><summary>Show ${remaining.length} more (max 20)</summary><table><tbody>${renderErrorRows(remaining)}</tbody></table></details>`;
 }
 
-function renderSessionRows(items, csrf) {
-  if (!items.length) return '<tr><td colspan="5" class="empty">No active OAuth client sessions.</td></tr>';
-  return items.map(item => {
-    const devices = item.devices?.length
-      ? `<div class="session-devices">${item.devices.map(device => `<span class="session-device"><strong>${escapeHtml(device.deviceName)}</strong><small>${escapeHtml(shortId(device.deviceId))}</small></span>`).join('')}</div>`
-      : '<div class="session-devices"><span class="muted">No device activity yet</span></div>';
-    const rename = `<form method="post" action="/dashboard/sessions/${encodeURIComponent(item.activitySessionId)}/rename">${csrfField(csrf)}<input name="client_name" maxlength="128" value="${escapeHtml(item.clientName)}" aria-label="OAuth client name"><button type="submit">Rename</button></form>`;
-    return `<tr><td class="session-client"><strong>${escapeHtml(item.clientName)}</strong><small>${escapeHtml(item.clientRaw)}</small>${rename}${devices}</td><td>${escapeHtml(formatTime(item.startedAt))}</td><td>${escapeHtml(formatTime(item.lastSeenAt))}</td><td><code>${escapeHtml(item.activitySessionId)}</code></td><td><form method="post" action="/dashboard/sessions/${encodeURIComponent(item.activitySessionId)}/end">${csrfField(csrf)}<button type="submit">Disconnect client session</button></form></td></tr>`;
+function formatElapsed(startedAt, now = Date.now()) {
+  const seconds = Math.max(0, Math.floor((Number(now) - Number(startedAt || now)) / 1000));
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m ${seconds % 60}s`;
+  const hours = Math.floor(minutes / 60);
+  return `${hours}h ${minutes % 60}m`;
+}
+
+function renderSessionCallRows(calls) {
+  if (!calls.length) return '<tr><td colspan="6" class="empty">No tool calls recorded for this session.</td></tr>';
+  return calls.map(call => {
+    const device = call.deviceName ? `${escapeHtml(call.deviceName)} <small>${escapeHtml(shortId(call.deviceId))}</small>` : call.deviceId ? '<span class="muted">Unavailable or unpaired device</span>' : '<span class="muted">No device target</span>';
+    const outcome = call.outcome === 'pending' ? 'pending' : escapeHtml(call.outcome);
+    return `<tr><td>UNKNOWN</td><td><code>${escapeHtml(call.tool)}</code></td><td>${device}</td><td>${escapeHtml(formatTime(call.startedAt))}</td><td data-elapsed-start="${Number(call.startedAt)}">${escapeHtml(formatElapsed(call.startedAt))}</td><td>${outcome}<small>MCP ${escapeHtml(shortId(call.mcpSessionId))} · request ${escapeHtml(call.requestId ?? 'unknown')}</small></td></tr>`;
   }).join('');
+}
+
+function renderSessionRows(items, csrf, accountId) {
+  if (!items.length) return '<tr><td colspan="6" class="empty">No active OAuth client sessions.</td></tr>';
+  return items.map(item => {
+    const rename = `<form method="post" action="/dashboard/sessions/${encodeURIComponent(item.activitySessionId)}/rename">${csrfField(csrf)}<input name="client_name" maxlength="128" value="${escapeHtml(item.clientName)}" aria-label="OAuth client name"><button type="submit">Rename</button></form>`;
+    const devices = item.devices?.length ? `<div class="session-devices">${item.devices.map(device => `<span class="session-device"><strong>${escapeHtml(device.deviceName)}</strong><small>${escapeHtml(shortId(device.deviceId))}</small></span>`).join('')}</div>` : '<div class="session-devices"><span class="muted">No device activity yet</span></div>';
+    const calls = item.activity.calls || [];
+    const activity = `<div class="session-activity"><div><strong>Agent:</strong> UNKNOWN <small>identity not supplied by trusted gateway provenance</small></div><div><strong>Account:</strong> <code>${escapeHtml(accountId)}</code></div><div><strong>Active calls:</strong> ${formatNumber(item.activity.activeCount)} <small>Recent detail: ${calls.length} / ${item.activity.detailLimit}</small></div><table class="session-call-table"><thead><tr><th>Agent</th><th>Tool</th><th>Device</th><th>Invoked</th><th>Elapsed</th><th>Outcome / request</th></tr></thead><tbody>${renderSessionCallRows(calls)}</tbody></table></div>`;
+    const state = item.activity.activeCount ? `<span class="health">${formatNumber(item.activity.activeCount)} running</span>` : '<span class="muted">idle</span>';
+    return `<tr><td class="session-client"><strong>${escapeHtml(item.clientName)}</strong><small>OAuth application · ${escapeHtml(item.clientRaw)}</small>${rename}<small>OAuth session</small><code>${escapeHtml(item.activitySessionId)}</code><small>Started ${escapeHtml(formatTime(item.startedAt))} · Last seen ${escapeHtml(formatTime(item.lastSeenAt))}</small>${devices}</td><td>UNKNOWN</td><td>${state}${activity}</td><td>${escapeHtml(formatTime(item.activity.lastToolAt))}</td><td>${formatNumber(item.activity.calls.length)} recent</td><td><form method="post" action="/dashboard/sessions/${encodeURIComponent(item.activitySessionId)}/end">${csrfField(csrf)}<button type="submit">Disconnect client session</button></form></td></tr>`;
+  }).join('');
+}
+
+function renderSessionPagination(page, query) {
+  const makeUrl = nextPage => {
+    const params = new URLSearchParams();
+    if (query.range) params.set('range', String(query.range));
+    params.set('session_page', String(nextPage));
+    if (page.query) params.set('session_query', page.query);
+    if (page.activity !== 'all') params.set('session_activity', page.activity);
+    if (page.deviceId) params.set('session_device', page.deviceId);
+    if (page.pageSize !== 25) params.set('session_page_size', String(page.pageSize));
+    return `/dashboard?${params.toString()}`;
+  };
+  return `<div class="session-pagination"><span>Showing ${page.items.length ? (page.page - 1) * page.pageSize + 1 : 0}–${Math.min(page.page * page.pageSize, page.total)} of ${formatNumber(page.total)} active sessions · page ${page.page} / ${page.pageCount}</span><nav>${page.page > 1 ? `<a rel="prev" href="${escapeHtml(makeUrl(page.page - 1))}">Previous</a>` : '<span class="muted">Previous</span>'}${page.page < page.pageCount ? `<a rel="next" href="${escapeHtml(makeUrl(page.page + 1))}">Next</a>` : '<span class="muted">Next</span>'}</nav></div>`;
+}
+
+function renderSessionsTable(page, csrf, accountId, devices, query) {
+  const deviceOptions = devices.map(device => `<option value="${escapeHtml(device.deviceId)}"${page.deviceId === device.deviceId ? ' selected' : ''}>${escapeHtml(device.deviceName)}</option>`).join('');
+  const controls = `<form class="session-filters" method="get" action="/dashboard"><input type="hidden" name="range" value="${escapeHtml(query.range || 'day')}"><input type="hidden" name="session_page_size" value="${page.pageSize}"><input type="search" name="session_query" maxlength="128" value="${escapeHtml(page.query)}" placeholder="Search client ID or session" aria-label="Search OAuth sessions"><select name="session_activity" aria-label="Filter activity"><option value="all"${page.activity === 'all' ? ' selected' : ''}>All activity</option><option value="active"${page.activity === 'active' ? ' selected' : ''}>Running calls</option><option value="idle"${page.activity === 'idle' ? ' selected' : ''}>Idle sessions</option></select><select name="session_device" aria-label="Filter device"><option value="">All devices</option>${deviceOptions}</select><button type="submit">Apply</button></form>`;
+  return `${controls}${renderSessionPagination(page, query)}<table class="sessions-table"><thead><tr><th>OAuth application / session</th><th>Agent</th><th>Activity</th><th>Last invocation</th><th>Recent calls</th><th>State</th></tr></thead><tbody>${renderSessionRows(page.items, csrf, accountId)}</tbody></table>${renderSessionPagination(page, query)}`;
 }
 
 function renderToolDefinitions(toolUsage, toolDefinitions) {
@@ -226,11 +265,8 @@ function renderSkillLoadsTable(items) {
   return `<table><thead><tr><th>Skill</th><th>Loads</th><th>Failures</th><th>Output</th><th>Estimated tokens</th></tr></thead><tbody>${renderSkillRows(items)}</tbody></table>`;
 }
 
-function renderSessionsTable(items, csrf) {
-  return `<table class="sessions-table"><thead><tr><th>OAuth client</th><th>Started</th><th>Last seen</th><th>Client session</th><th>State</th></tr></thead><tbody>${renderSessionRows(items, csrf)}</tbody></table>`;
-}
 
-function dashboardFragments({ usage, devices, csrf, period }) {
+function dashboardFragments({ usage, devices, csrf, period, sessionPage, accountId }) {
   return {
     status: renderGatewayStatus(devices, usage.schema || {}),
     metrics: renderAccountMetrics(usage),
@@ -238,13 +274,13 @@ function dashboardFragments({ usage, devices, csrf, period }) {
     topTools: renderTopToolsTable(usage.topTools),
     skillLoads: renderSkillLoadsTable(usage.skillLoads),
     errors: renderRecentErrors(usage.recentErrors),
-    sessions: renderSessionsTable(usage.activitySessions, csrf),
-    sessionCount: String(usage.activitySessions.length)
+    sessions: renderSessionsTable(sessionPage, csrf, accountId, devices, { range: period.key }),
+    sessionCount: String(sessionPage.total)
   };
 }
 
-function dashboardHtml({ account, usage, devices, csrf, baseUrl, serverVersion, period }) {
-  const fragments = dashboardFragments({ usage, devices, csrf, period });
+function dashboardHtml({ account, usage, devices, csrf, baseUrl, serverVersion, period, sessionPage }) {
+  const fragments = dashboardFragments({ usage, devices, csrf, period, sessionPage, accountId: account.accountId });
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>MCP Device Dashboard</title>
@@ -253,7 +289,7 @@ function dashboardHtml({ account, usage, devices, csrf, baseUrl, serverVersion, 
 </style></head><body><main>
 <header class="top"><div><div class="brand">MCP DEVICE <span class="version">v${escapeHtml(serverVersion || 'unknown')}</span></div><div><a href="/dashboard">Dashboard</a> · <a href="/pair">Pair device</a> · <a href="/help">Help</a></div><div class="strip" data-live="status">${fragments.status}</div></div><div class="account">${escapeHtml(account.email || account.accountId)}<br>${escapeHtml(account.accountId)}</div></header>
 ${devices.length ? '' : `<div class="onboarding"><h2>Pair your first device</h2><p>Connect a device to make its tools available through this MCP Device server.</p><a class="button" href="/pair">Pair a device</a>${quickGuide(baseUrl)}</div>`}
-<div class="scope-row"><div class="scope"><strong>Usage for this account</strong> · rolling ${escapeHtml(period.label)} window · IN = server → device · OUT = device → server.</div>${renderPeriodControls(period)}</div>
+<div class="scope-row"><div class="scope"><strong>Usage for this account</strong> · rolling ${escapeHtml(period.label)} window · IN = gateway → device · OUT = device → gateway.</div>${renderPeriodControls(period)}</div>
 <div class="metrics" data-live="metrics">${fragments.metrics}</div>
 <section><div class="section-head"><h2>Devices</h2><div class="device-tools"><input id="device-search" data-device-filter type="search" placeholder="Search name / host / id" aria-label="Search devices"><select id="device-status" data-device-filter aria-label="Filter device status"><option value="all">All status</option><option value="online">Online</option><option value="offline">Offline</option></select><select id="device-sort" data-device-filter aria-label="Sort devices"><option value="activity">Recent activity</option><option value="name">Name</option><option value="traffic">Traffic</option><option value="errors">Errors</option></select></div></div><div data-live="devices">${fragments.devices}</div></section>
 <section><h2>Top tools</h2><div data-live="topTools">${fragments.topTools}</div></section>
@@ -410,7 +446,7 @@ export function installDashboardRoutes(app, { accountFromRequest, usageStore, de
     res.status(404).type('text').send('Resource unavailable.');
   }
 
-  async function loadDashboardData(account, period) {
+  async function loadDashboardData(account, period, query = {}) {
     const latestPackageVersion = typeof deviceReleaseProvider?.latestVersion === 'function'
       ? await deviceReleaseProvider.latestVersion().catch(() => null)
       : null;
@@ -448,19 +484,19 @@ export function installDashboardRoutes(app, { accountFromRequest, usageStore, de
       ...item,
       deviceName: item.deviceId ? devicesById.get(item.deviceId)?.deviceName || null : null
     }));
-    usage.activitySessions = usage.activitySessions.map(item => {
-      const client = clientLabel(item.clientId, oauthClientLookup, item.displayName);
-      const deviceIds = typeof usageStore.getActivitySessionDeviceIds === 'function'
-        ? usageStore.getActivitySessionDeviceIds(account.accountId, item.activitySessionId, { limit: 20 })
-        : [];
-      return {
-        ...item,
-        clientName: client.name,
-        clientRaw: client.raw,
-        devices: deviceIds.map(deviceId => devicesById.get(deviceId)).filter(Boolean)
-      };
+    const sessionPage = usageStore.listActivitySessionsPage(account.accountId, {
+      page: query.session_page, pageSize: query.session_page_size ?? 25, query: query.session_query,
+      activity: query.session_activity, deviceId: query.session_device
     });
-    return { usage, devices };
+    sessionPage.items = sessionPage.items.map(item => {
+      const client = clientLabel(item.clientId, oauthClientLookup, item.displayName);
+      const activity = usageStore.getSessionToolActivity(account.accountId, item.activitySessionId);
+      const calls = activity.calls.map(call => ({ ...call, deviceName: call.deviceId ? devicesById.get(call.deviceId)?.deviceName || null : null }));
+      const deviceIds = usageStore.getActivitySessionDeviceIds(account.accountId, item.activitySessionId, { limit: 20 });
+      const sessionDevices = deviceIds.map(deviceId => devicesById.get(deviceId)).filter(Boolean);
+      return { ...item, clientName: client.name, clientRaw: client.raw, devices: sessionDevices, activity: { ...activity, calls } };
+    });
+    return { usage, devices, sessionPage };
   }
 
   app.get('/dashboard', async (req, res) => {
@@ -468,10 +504,10 @@ export function installDashboardRoutes(app, { accountFromRequest, usageStore, de
     if (!account) return;
     const csrf = ensureCsrf(req, res);
     const period = usagePeriod(req.query?.range);
-    const { usage, devices } = await loadDashboardData(account, period);
+    const { usage, devices, sessionPage } = await loadDashboardData(account, period, req.query || {});
     const baseUrl = typeof baseUrlFromRequest === 'function' ? baseUrlFromRequest(req) : `${req.protocol}://${req.get('host')}`;
     res.set('Cache-Control', 'no-store');
-    res.status(200).type('html').send(dashboardHtml({ account, usage, devices, csrf, baseUrl, serverVersion, period }));
+    res.status(200).type('html').send(dashboardHtml({ account, usage, devices, csrf, baseUrl, serverVersion, period, sessionPage }));
   });
 
   app.get('/dashboard/state', async (req, res) => {
@@ -479,9 +515,9 @@ export function installDashboardRoutes(app, { accountFromRequest, usageStore, de
     if (!account) return;
     const csrf = ensureCsrf(req, res);
     const period = usagePeriod(req.query?.range);
-    const { usage, devices } = await loadDashboardData(account, period);
+    const { usage, devices, sessionPage } = await loadDashboardData(account, period, req.query || {});
     res.set('Cache-Control', 'no-store');
-    res.status(200).json(dashboardFragments({ usage, devices, csrf, period }));
+    res.status(200).json(dashboardFragments({ usage, devices, csrf, period, sessionPage, accountId: account.accountId }));
   });
 
   app.get('/dashboard/activity', (req, res) => {
