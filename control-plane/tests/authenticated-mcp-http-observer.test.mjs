@@ -330,8 +330,9 @@ test('P02 H03 authenticated list_devices route paginates eight owned devices and
       assert.ok(envelope.result);
       const result = envelope.result.structuredContent;
       assert.ok(result);
-      const textResult = JSON.parse(envelope.result.content.find(item => item.type === 'text').text);
-      assert.deepEqual(textResult, result);
+      const textResult = envelope.result.content.find(item => item.type === 'text')?.text;
+      assert.equal(textResult, `Listed ${result.devices.length} of ${result.total} devices${result.truncated ? '; more available' : ''}.`);
+      assert.doesNotThrow(() => JSON.stringify(result));
       pageSizes.push(result.devices.length);
       assert.equal(result.total, 8);
       assert.equal(result.devices.some(device => device.device_id === 'foreign-h03' || device.device_id === 'revoked-h03'), false);

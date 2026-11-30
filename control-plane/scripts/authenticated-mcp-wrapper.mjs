@@ -24,6 +24,7 @@ import { normalizeExternalMcpConfig } from './upstreams/config.mjs';
 import { isExternalResourceUri } from './upstreams/resource-uri.mjs';
 import { FILESYSTEM_TOOL_DEFINITIONS, filesystemToolMeta, listProcessTools, shellExecuteToolMeta } from './device-execution-tool-definitions.mjs';
 import { callCustomTool, isLocalCustomTool, listCustomTools } from './custom-tools/index.mjs';
+import { projectStructuredResultForClient } from './custom-tools/response-utils.mjs';
 import {
   AUTH_SUPPORTED_SCOPES,
   AccountAuthProvider,
@@ -659,7 +660,7 @@ async function routeObservedToolCall(request, context) {
     const durationMs = Date.now() - startedAt;
     console.log(`[tool-call:finish] ${toolName} durationMs=${durationMs}`);
     if (durationMs > slowToolThresholdMs) console.log(`[tool-call:slow] ${toolName} durationMs=${durationMs}`);
-    return result;
+    return projectStructuredResultForClient(toolName, result, { protocolRevision: context.protocolRevision });
   } catch (error) {
     console.log(`[tool-call:error] ${toolName} durationMs=${Date.now() - startedAt}`);
     throw error;
@@ -692,7 +693,7 @@ function currentResourceContext(callerContext = {}) {
   };
 }
 
-function createProxyServer({ era = 'legacy', accountId, activitySessionId, callerKey, callerCategory, callerSubject }) {
+function createProxyServer({ era = 'legacy', accountId, activitySessionId, callerKey, callerCategory, callerSubject, protocolRevision = null }) {
   const metadata = workspaceSnapshot().server;
   const server = new Server(
     {
@@ -724,8 +725,11 @@ function createProxyServer({ era = 'legacy', accountId, activitySessionId, calle
     });
     return { tools };
   });
-  const callerContext = { accountId, activitySessionId, callerKey, callerCategory, callerSubject };
-  server.setRequestHandler('tools/call', (request, extra = {}) => routeObservedToolCall(request, observedRequestContext(callerContext, extra)));
+  const callerContext = { accountId, activitySessionId, callerKey, callerCategory, callerSubject, protocolRevision };
+  server.setRequestHandler('tools/call', (request, extra = {}) => routeObservedToolCall(request, observedRequestContext({
+    ...callerContext,
+    protocolRevision: server.getNegotiatedProtocolVersion?.() || callerContext.protocolRevision || null
+  }, extra)));
   server.setRequestHandler('resources/list', async () => {
     const context = currentResourceContext(callerContext);
     return { resources: [...listRepoResources(context), ...await externalMcpManager.listResources()] };
@@ -1065,7 +1069,8 @@ function modernCallerContext(ctx = {}) {
     activitySessionId: ctx.authInfo?.activitySessionId || null,
     callerKey: callerKeyFromParts({ accountId: accountId || '', oauthClientId, staticBearer }),
     callerCategory,
-    callerSubject
+    callerSubject,
+    protocolRevision: ctx.requestInfo?.headers?.get?.('mcp-protocol-version') || null
   };
 }
 
@@ -1110,7 +1115,8 @@ async function createTransport(req) {
     activitySessionId: req.auth?.activitySessionId || null,
     callerKey: callerKeyFromRequest(req),
     callerCategory: callerCategoryFromRequest(req),
-    callerSubject: callerSubjectFromRequest(req)
+    callerSubject: callerSubjectFromRequest(req),
+    protocolRevision: String(req.headers['mcp-protocol-version'] || '').trim() || null
   });
 
   if (!useStatefulMcpSessions) {

@@ -10,6 +10,12 @@ export function observedRequestContext(baseContext = {}, extra = {}) {
     ...baseContext,
     mcpSessionId: extra.sessionId || null,
     requestId: extra.requestId ?? null,
+    protocolRevision: extra.classification?.revision
+      || extra.request?.headers?.get?.('mcp-protocol-version')
+      || extra.mcpReq?.headers?.['mcp-protocol-version']
+      || extra.http?.req?.headers?.['mcp-protocol-version']
+      || baseContext.protocolRevision
+      || null,
     signal: signals.length === 0 ? null : signals.length === 1 ? signals[0] : AbortSignal.any(signals)
   };
 }
