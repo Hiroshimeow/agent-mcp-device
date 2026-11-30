@@ -182,10 +182,20 @@ test('local_wiki stays hidden from tools/list in every runtime profile while dis
       const listedData = listedText.split(/\r?\n/).filter(line => line.startsWith('data: ')).map(line => line.slice(6));
       const payload = JSON.parse(listedData.find(line => line.includes('"tools"')));
       const names = payload.result.tools.map(tool => tool.name);
-      assert.equal(names.includes('local_wiki'), false, profile);
-      for (const required of ['local_status', 'local_search', 'local_read', 'local_graph', 'local_index', 'list_devices']) {
+      for (const hidden of ['local_wiki', 'local_status', 'local_search', 'local_read', 'local_graph', 'local_index']) {
+        assert.equal(names.includes(hidden), false, profile + ': eager leak ' + hidden);
+      }
+      for (const required of ['list_devices', 'external_tool_search', 'external_tool_call_read', 'skill_catalog', 'load_skill']) {
         assert.ok(names.includes(required), profile + ': missing ' + required);
       }
+      if (profile === 'yolo') {
+        for (const required of ['image_preview', 'interact_with_process', 'external_tool_call_write']) {
+          assert.ok(names.includes(required), profile + ': missing ' + required);
+        }
+      }
+      const schemaBytes = Buffer.byteLength(JSON.stringify({ tools: payload.result.tools }), 'utf8');
+      assert.ok(schemaBytes <= 8000, profile + ': eager schema bytes=' + schemaBytes);
+      assert.ok(Math.ceil(schemaBytes / 4) <= 2000, profile + ': eager schema token estimate');
       const discovery = await legacyMessage(f.base, f.token, {
         jsonrpc: '2.0', id: 3, method: 'resources/list', params: {}
       }, sessionId);

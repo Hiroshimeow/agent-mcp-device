@@ -4,7 +4,8 @@ import assert from 'node:assert/strict';
 import {
   catalogToolBytes,
   classifyExternalToolLane,
-  selectExternalCatalog
+  selectExternalCatalog,
+  selectLocalEagerCatalog
 } from '../scripts/catalog-budget.mjs';
 
 function tool(name, serverId, annotations) {
@@ -33,6 +34,40 @@ test('catalogToolBytes measures exact serialized UTF-8 bytes', () => {
   const item = tool('alpha_read', 'alpha', READ_ONLY);
   assert.equal(catalogToolBytes(item), Buffer.byteLength(JSON.stringify(item), 'utf8'));
   assert.notEqual(catalogToolBytes(item), JSON.stringify(item).length);
+});
+
+test('local eager catalog is deterministic, compact, and does not mutate full definitions', () => {
+  const original = [
+    {
+      name: 'read_text_file',
+      description: 'Long tool description.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          path: { type: 'string', description: 'Long path description.' }
+        },
+        required: ['path'],
+        additionalProperties: false
+      },
+      annotations: READ_ONLY
+    },
+    {
+      name: 'project_inspect',
+      description: 'Deferred tool.',
+      inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+      annotations: READ_ONLY
+    }
+  ];
+  const snapshot = structuredClone(original);
+  const selected = selectLocalEagerCatalog(original, ['read_text_file']);
+
+  assert.deepEqual(selected.map(item => item.name), ['read_text_file']);
+  assert.equal(selected[0].description, undefined);
+  assert.equal(selected[0].inputSchema.properties.path.description, undefined);
+  assert.deepEqual(selected[0].inputSchema.required, ['path']);
+  assert.equal(selected[0].inputSchema.additionalProperties, false);
+  assert.deepEqual(selected[0].annotations, READ_ONLY);
+  assert.deepEqual(original, snapshot);
 });
 
 test('missing or incomplete risk annotations use the conservative write lane', () => {

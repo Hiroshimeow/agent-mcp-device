@@ -2,6 +2,41 @@ export function catalogToolBytes(tool) {
   return Buffer.byteLength(JSON.stringify(tool), 'utf8');
 }
 
+export const DEFAULT_LOCAL_EAGER_TOOL_NAMES = Object.freeze([
+  'read_text_file',
+  'shell_execute',
+  'start_process',
+  'read_process_output',
+  'interact_with_process',
+  'terminate_process',
+  'image_preview',
+  'skill_catalog',
+  'load_skill',
+  'external_tool_search',
+  'external_tool_call_read',
+  'external_tool_call_write',
+  'list_devices'
+]);
+
+function compactSchemaValue(value) {
+  if (Array.isArray(value)) return value.map(compactSchemaValue);
+  if (!value || typeof value !== 'object') return value;
+  const compact = {};
+  for (const [key, item] of Object.entries(value)) {
+    if (key === 'description') continue;
+    compact[key] = compactSchemaValue(item);
+  }
+  return compact;
+}
+
+export function selectLocalEagerCatalog(tools = [], names = DEFAULT_LOCAL_EAGER_TOOL_NAMES) {
+  const byName = new Map(tools.map(tool => [tool.name, tool]));
+  return names
+    .map(name => byName.get(name))
+    .filter(Boolean)
+    .map(tool => compactSchemaValue(tool));
+}
+
 export function classifyExternalToolLane(tool) {
   const annotations = tool?.annotations;
   return annotations?.readOnlyHint === true &&

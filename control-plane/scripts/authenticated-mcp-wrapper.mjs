@@ -18,6 +18,7 @@ import { LOCAL_COLLISION_TOOL_NAMES, workspaceCatalogChanges } from './tool-surf
 import { createSkillRegistry } from './skills/index.mjs';
 import { registerSkillsExtension } from './skills/mcp-adapter.mjs';
 import { createExternalToolBroker } from './external-tool-broker.mjs';
+import { selectLocalEagerCatalog } from './catalog-budget.mjs';
 import { createExternalMcpManager } from './upstreams/manager.mjs';
 import { normalizeExternalMcpConfig } from './upstreams/config.mjs';
 import { isExternalResourceUri } from './upstreams/resource-uri.mjs';
@@ -335,6 +336,10 @@ async function listMergedTools() {
   return tools.filter(tool => shouldExposeToolForProfile(tool, runtimeProfile));
 }
 
+async function listEagerTools() {
+  return selectLocalEagerCatalog(await listMergedTools());
+}
+
 function persistSchemaSnapshot(tools) {
   const toolSchemaBytes = Buffer.byteLength(JSON.stringify({ tools }), 'utf8');
   const estimatedTokens = Math.ceil(toolSchemaBytes / 4);
@@ -355,7 +360,7 @@ function persistSchemaSnapshot(tools) {
 }
 
 async function refreshDeviceSchemaSnapshot() {
-  const tools = await listMergedTools();
+  const tools = await listEagerTools();
   return persistSchemaSnapshot(tools);
 }
 
@@ -707,7 +712,7 @@ function createProxyServer({ era = 'legacy', accountId, activitySessionId, calle
   );
 
   server.setRequestHandler('tools/list', async () => {
-    const tools = await listMergedTools();
+    const tools = await listEagerTools();
     const { toolSchemaBytes, estimatedTokens, estimationMethod } = persistSchemaSnapshot(tools);
     deviceUsageStore.recordCatalogList({
       accountId,
