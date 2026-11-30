@@ -3,6 +3,7 @@ import { basename, join, resolve, relative, sep, isAbsolute } from 'node:path';
 import { LogPalace } from '../../log-palace/store.js';
 import type { KnowledgeCard, KnowledgeEvidence, KnowledgePreview, PalaceOptions, PalaceProvider, InvokeContext, KnowledgeScope } from './types.js';
 import { PalaceStore, type EvidenceLocation } from './store.js';
+import { matchedSnippet } from './retrieval.js';
 import { SourceCatalog, extractDocument, extractObservation, gitSnapshot, readDocument } from './sources.js';
 import { abort, assertLive, boundedInt, canonical, cardHash, clip, hash, object, preview, scopeOf, text } from './util.js';
 export type * from './types.js';
@@ -147,7 +148,8 @@ class Provider implements PalaceProvider {
     const items:KnowledgePreview[]=[];
     let truncated=rows.length>limit;
     for(const card of rows.slice(0,limit)){
-      const item=preview(card),proposal={items:[...items,item],total:rows.length,truncated,nextCursor:list?card.id:null};
+      const item=preview(card);if(!list)item.match=matchedSnippet(card,query);
+      const proposal={items:[...items,item],total:rows.length,truncated,nextCursor:list?card.id:null};
       if(Buffer.byteLength(JSON.stringify(proposal),'utf8')>maxBytes){truncated=true;break;}
       items.push(item);
     }

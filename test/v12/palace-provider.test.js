@@ -28,7 +28,11 @@ async function seed(p,logs,text='Error SQLITE_BUSY: configure bounded retry; the
   await p.invoke('knowledge.ingest',{});
   const results=await search(p,'SQLITE_BUSY');
   assert.equal(results.items.length,1);
-  return (await p.invoke('knowledge.read',{ref:results.items[0].read_ref})).card;
+  const card=(await p.invoke('knowledge.read',{ref:results.items[0].read_ref})).card;
+  const match=results.items[0].match;assert.ok(match);
+  assert.equal(Buffer.from(card.body,'utf8').subarray(...match.spanUtf8).toString('utf8'),match.text);
+  assert.match(match.text,/SQLITE_BUSY/);
+  return card;
 }
 function tableCount(dataRoot,table) {
   const db=new DatabaseSync(join(dataRoot,'palace.sqlite'),{readOnly:true});
