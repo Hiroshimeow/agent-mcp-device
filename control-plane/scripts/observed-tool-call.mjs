@@ -1,11 +1,16 @@
 const TIMEOUT_CODES = new Set(['DEVICE_REQUEST_TIMEOUT', 'ETIMEDOUT']);
 
 export function observedRequestContext(baseContext = {}, extra = {}) {
+  const signals = [...new Set([
+    extra.signal,
+    extra.mcpReq?.signal,
+    extra.http?.req?.signal
+  ].filter(Boolean))];
   return {
     ...baseContext,
     mcpSessionId: extra.sessionId || null,
     requestId: extra.requestId ?? null,
-    signal: extra.signal || null
+    signal: signals.length === 0 ? null : signals.length === 1 ? signals[0] : AbortSignal.any(signals)
   };
 }
 

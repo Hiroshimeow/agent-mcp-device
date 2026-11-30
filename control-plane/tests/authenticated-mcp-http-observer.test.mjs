@@ -24,7 +24,7 @@ async function freePort() {
   return port;
 }
 
-function modernRequest(base, token, name, args, id) {
+function modernRequest(base, token, name, args, id, options = {}) {
   return fetch(base + '/mcp', {
     method: 'POST',
     headers: {
@@ -45,7 +45,8 @@ function modernRequest(base, token, name, args, id) {
           'io.modelcontextprotocol/clientCapabilities': {}
         }
       }
-    })
+    }),
+    ...options
   });
 }
 
@@ -107,6 +108,8 @@ async function setup({ stateful, profile = 'yolo', contextCatalog = false, embed
     dispatchStarted = new Promise(resolve => { releaseDispatch = resolve; });
   };
   let signalSeen = null;
+  let handlerStartedResolve;
+  const handlerStarted = new Promise(resolve => { handlerStartedResolve = resolve; });
   resetDispatchGate();
 
   const runtime = await startServerRuntime({
@@ -130,6 +133,7 @@ async function setup({ stateful, profile = 'yolo', contextCatalog = false, embed
       annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false, openWorldHint: false },
       handler: async ({ outcome = 'wait' }, context) => {
         signalSeen = context.signal || null;
+        handlerStartedResolve?.();
         if (outcome === 'wait') {
           const gate = dispatchStarted;
           await new Promise(resolve => { const old = releaseDispatch; releaseDispatch = resolve; if (!old) resolve(); });
@@ -147,6 +151,8 @@ async function setup({ stateful, profile = 'yolo', contextCatalog = false, embed
     dir, base, token, account, activitySessionId, runtime, db,
     getPending() { return db.prepare("SELECT * FROM session_tool_activity WHERE account_id=? AND activity_session_id=? AND outcome='pending' ORDER BY call_id DESC").all(account.accountId, activitySessionId); },
     getCalls() { return db.prepare("SELECT * FROM session_tool_activity WHERE account_id=? AND activity_session_id=? ORDER BY call_id DESC").all(account.accountId, activitySessionId); },
+    getSignal() { return signalSeen; },
+    waitForHandler() { return handlerStarted; },
     release() { releaseDispatch?.(); },
     close: async () => {
       try { db.close(); } catch {}
@@ -360,6 +366,47 @@ test('authenticated modern stateless HTTP handler records pending metadata befor
     await result.text();
     assert.equal(f.getCalls()[0].outcome, expected);
   }
+});
+
+test('authenticated modern stateless HTTP disconnect cancels only its pending tool call', async t => {
+  const f = await setup({ stateful: false });
+  t.after(() => f.close());
+
+  const controller = new AbortController();
+  const request = modernRequest(f.base, f.token, 'observer_probe', { outcome: 'wait' }, 4301, { signal: controller.signal });
+  const requestOutcome = request.then(
+    response => ({ response }),
+    error => ({ error })
+  );
+  await Promise.race([
+    f.waitForHandler(),
+    new Promise((_, reject) => setTimeout(() => reject(new Error('handler did not start')), 2000))
+  ]);
+  assert.equal(f.getPending().length, 1);
+  assert.ok(f.getSignal(), 'HTTP tool handler must receive a request cancellation signal');
+  assert.equal(f.getSignal().aborted, false);
+
+  controller.abort();
+  const clientOutcome = await requestOutcome;
+  assert.equal(clientOutcome.error?.name, 'AbortError');
+
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(f.getSignal().aborted, true);
+  assert.equal(f.getPending().length, 0);
+  assert.equal(f.getCalls()[0].outcome, 'interrupted');
+
+  // A late completion from work that ignored cancellation must not resettle success.
+  f.release();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(f.getCalls().length, 1);
+  assert.equal(f.getCalls()[0].outcome, 'interrupted');
+
+  // Cancellation is request-scoped; unrelated work still completes normally.
+  const unrelated = await modernRequest(f.base, f.token, 'observer_probe', { outcome: 'success' }, 4302);
+  assert.equal(unrelated.status, 200);
+  await unrelated.text();
+  assert.equal(f.getCalls()[0].outcome, 'success');
+  assert.equal(f.getCalls()[1].outcome, 'interrupted');
 });
 
 test('authenticated legacy stateful HTTP handler records SDK request and session metadata', async t => {
