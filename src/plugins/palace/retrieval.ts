@@ -78,7 +78,17 @@ function nextCodePoint(value:string,index:number):number {
 }
 function boundedAround(value:string,start:number,end:number,anchorStart:number,anchorEnd:number,maxBytes:number):[number,number] {
   if(Buffer.byteLength(value.slice(start,end),'utf8')<=maxBytes)return [start,end];
-  let left=anchorStart,right=anchorEnd;
+  let left=anchorStart,right=anchorStart;
+  while(right<anchorEnd){
+    const next=nextCodePoint(value,right);
+    if(Buffer.byteLength(value.slice(left,next),'utf8')>maxBytes)break;
+    right=next;
+  }
+  if(right===left){
+    const next=nextCodePoint(value,left);
+    return [left,Math.min(next,value.length)];
+  }
+  if(right<anchorEnd)return [left,right];
   while(left>start||right<end){
     let changed=false;
     if(right<end){
@@ -93,28 +103,42 @@ function boundedAround(value:string,start:number,end:number,anchorStart:number,a
   }
   return [left,right];
 }
+interface NormalizedRawView { text:string;starts:number[];ends:number[] }
+function normalizedRawView(value:string):NormalizedRawView {
+  let text='';const starts:number[]=[],ends:number[]=[];
+  for(let start=0;start<value.length;){
+    let end=nextCodePoint(value,start);
+    while(end<value.length&&/\p{M}/u.test(value.slice(end,nextCodePoint(value,end))))end=nextCodePoint(value,end);
+    const part=normalized(value.slice(start,end));
+    for(let i=0;i<part.length;i++){starts.push(start);ends.push(end);}
+    text+=part;start=end;
+  }
+  return {text,starts,ends};
+}
 export function matchedSnippet(card:KnowledgeCard,query:string,maxBytes=512):KnowledgeMatch|undefined {
   if(!Number.isSafeInteger(maxBytes)||maxBytes<32)return undefined;
-  const body=card.body,bodyLower=body.toLocaleLowerCase();
+  const body=card.body,view=normalizedRawView(body);
   const excluded=negatedIdentifiers(query);
   const exact=identifiers(query).filter(id=>!excluded.has(id));
   const anchors=(exact.length?exact:queryTerms(query).map(stem)).filter(term=>term.length>=2);
   let best:{start:number;end:number;anchorStart:number;anchorEnd:number;score:number}|undefined;
   for(const anchor of anchors){
     let from=0;
-    while(from<bodyLower.length){
-      const at=bodyLower.indexOf(anchor,from);
+    while(from<view.text.length){
+      const at=view.text.indexOf(anchor,from);
       if(at<0)break;
-      const before=body.slice(0,at),after=body.slice(at+anchor.length);
+      const rawAnchorStart=view.starts[at],rawAnchorEnd=view.ends[at+anchor.length-1];
+      if(rawAnchorStart===undefined||rawAnchorEnd===undefined)break;
+      const before=body.slice(0,rawAnchorStart),after=body.slice(rawAnchorEnd);
       const leftMatch=[...before.matchAll(/[.!?\n。！？]/gu)].at(-1);
       const start=leftMatch?(leftMatch.index??0)+leftMatch[0].length:0;
       const rightMatch=after.match(/[.!?\n。！？]/u);
-      const end=rightMatch?at+anchor.length+(rightMatch.index??0)+rightMatch[0].length:body.length;
+      const end=rightMatch?rawAnchorEnd+(rightMatch.index??0)+rightMatch[0].length:body.length;
       const sentence=normalized(body.slice(start,end));
       const score=anchors.reduce((n,term)=>n+(sentence.includes(term)?1:0),0)+(exact.includes(anchor)?100:0);
       if(!best||score>best.score||(score===best.score&&end-start<best.end-best.start))
-        best={start,end,anchorStart:at,anchorEnd:at+anchor.length,score};
-      from=nextCodePoint(bodyLower,at);
+        best={start,end,anchorStart:rawAnchorStart,anchorEnd:rawAnchorEnd,score};
+      from=at+Math.max(1,anchor.length);
     }
   }
   if(!best)return undefined;

@@ -38,6 +38,46 @@ function tableCount(dataRoot,table) {
   const db=new DatabaseSync(join(dataRoot,'palace.sqlite'),{readOnly:true});
   try{return db.prepare('SELECT count(*) n FROM '+table).get().n;}finally{db.close();}
 }
+async function importCard(provider,id,summary,body) {
+  const originDeviceId='fixture-origin',recordHash=sha(body);
+  const card={
+    id,version:1,contentHash:'',summary,body,status:'validated',
+    originDeviceId,servingDeviceId:'A',scope:{visibility:'account'},
+    evidence:[{id:'ev:'+id,originDeviceId,sourceId:'fixture:'+id,sourceRef:'fixture:'+id,recordHash,
+      kind:'source_trace',sourceAvailable:true,observedAt:1}],
+    derivedFrom:[],provenance:[originDeviceId],updatedAt:1,lastVerifiedAt:1
+  };
+  card.contentHash=cardHash(card);
+  await provider.invoke('knowledge.import',{card});
+  return card;
+}
+
+test('public search bounds a long exact-identifier snippet to 512 UTF-8 bytes',async t=>{
+  const f=await fixture(t),p=await f.open();
+  const identifier='A'.repeat(300)+'-'+'B'.repeat(300);
+  assert.equal(Buffer.byteLength(identifier,'utf8'),601);
+  const body='prefix: '+identifier+'. suffix';
+  const card=await importCard(p,'long-id','Long identifier fixture',body);
+  const response=await search(p,identifier,{limit:1,maxBytes:65536});
+  assert.equal(response.items[0]?.id,card.id);
+  const match=response.items[0]?.match;assert.ok(match);
+  assert.ok(Buffer.byteLength(match.text,'utf8')<=512);
+  assert.equal(Buffer.from(body,'utf8').subarray(...match.spanUtf8).toString('utf8'),match.text);
+});
+
+test('public search maps NFC and NFD Vietnamese queries to the same raw body span',async t=>{
+  const f=await fixture(t),p=await f.open();
+  const body='Quy trình: khóa dự phòng nằm trong tủ màu xanh.';
+  const card=await importCard(p,'vi-normalized','Khóa dự phòng',body);
+  const nfc='Khóa dự phòng ở đâu?',nfd=nfc.normalize('NFD');
+  const nfcResult=await search(p,nfc,{limit:1,maxBytes:65536});
+  const nfdResult=await search(p,nfd,{limit:1,maxBytes:65536});
+  assert.equal(nfcResult.items[0]?.id,card.id);assert.equal(nfdResult.items[0]?.id,card.id);
+  const nfcMatch=nfcResult.items[0]?.match,nfdMatch=nfdResult.items[0]?.match;
+  assert.ok(nfcMatch);assert.ok(nfdMatch);assert.deepEqual(nfdMatch,nfcMatch);
+  assert.equal(Buffer.from(body,'utf8').subarray(...nfcMatch.spanUtf8).toString('utf8'),nfcMatch.text);
+  assert.match(nfcMatch.text,/khóa dự phòng/u);
+});
 
 test('runtime roots preserve bounded known-source discovery; explicit isolated roots stay narrow',()=>{
   const dataRoot=join(tmpdir(),'mcp-v12-catalog-only'),runtimeLogs=join(dataRoot,'logs');
