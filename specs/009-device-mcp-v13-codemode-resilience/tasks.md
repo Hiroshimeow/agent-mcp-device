@@ -26,5 +26,18 @@
 - [ ] **D009-015 [PLAN]** Compare existing P07 acceptance to new Code Mode/resilience acceptance, keep distinct immutable SHA and test matrix. Summarize PASS/FAIL/NOT_MEASURED and remaining owner decisions.
 - [ ] **D009-016 [AUDIT]** If all applicable gates PASS and release owner authorizes, package/deploy with rollback then verify final health and fresh 12h proof on final bytes; otherwise no release claim. Spawn narrowly scoped successor for remaining independent work without duplicating side effects.
 
+## P2b: Incident-driven MCP-Device correctness (operator feedback, 2026-12-09)
+
+Source: [operator-feedback-20261209.md](operator-feedback-20261209.md), 18 MCP-Device retrospective mentions (9 pending). **All tasks OPEN**; triage old feedback independently, do not rewrite old CDPA feedback status by asserting this v13 task is done.
+
+- [ ] **D009-017 [PLAN/REVIEW]** Reproduce `get_skill`, catalog fallback and repository-local skill discovery failures on actual G6/MD/G8 clients. Identify the owner and typed failure boundary. Block unauthorized skill loading; do not pretend a failed skill was loaded.
+- [ ] **D009-018 [DEV/TEST]** Fix safe large output handling (bounded preview/partial flag, byte count, optional secure authorized spill+hash) and bounded multipart/chunk input; independently verify hard limits, quota, truncation semantics, ownership and cleanup. Never silently truncate success evidence.
+- [ ] **D009-019 [DEV/TEST]** Resolve ambiguous device selection without silent host switching; verify explicit device ID precedence, project-affinity evidence, and actual PowerShell/CMD/bash interpreter. Test Windows and Linux syntactic differences.
+- [ ] **D009-020 [DEV/TEST]** Verify exact head/tail returned ranges, missing-file batch partial success and bounded recursive searches, including large files/UTF-8 boundaries and 28s deadline handling.
+- [ ] **D009-021 [DEV/TEST]** Validate retained process lifecycle and progress: RUNNING/EXITED, true exit status, reconnect without duplicate shell command, log paging, cancellation ownership and no broad kill.
+- [ ] **D009-022 [TEST/REVIEW/AUDIT]** Run cross-client transport failure matrix for F01–F06 plus Code Mode sandbox nested authorization. Independently verify >=100 fault cycles, no ambiguous mutating-call replay, 12h isolated soak and exact v13 worktree SHA; distinguish measured from blocked or unmeasured cases.
+
+D009-017..022 are append-only additions to D009-001..016, **not** a replacement of the historical P07 release gate. Any code implementation must use `E:\git-project\agent-mcp-device-v13-codemode-1209` (v1.0.12 base), never the v1.0.11 main repository or the sealed release candidate.
+
 ## Verification record template
 Every checked task includes: owner, exact SHA/path, timestamp and host, input and command, exit code, raw log location, expected vs observed, compatibility matrix, security disposition, rollback, and next owner. Do not mark unchecked tasks DONE from historical receipts.

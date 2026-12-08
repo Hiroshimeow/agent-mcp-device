@@ -34,6 +34,12 @@
 
 **Gate P3:** zero silent loss, zero unintended duplicate side effects in the test matrix, measurable reconnect report.
 
+## Phase 3b: Historical MCP-Device feedback becomes executable v13 tests
+
+Read `operator-feedback-20261209.md` and D009-017..022 before implementation/review. Reproduce the actual reported failures (skill catalog, output/input limits, device affinity/shell mismatches, head/tail and partial file reads, bounded searches, retained process status and disconnects). Choose the existing module that owns each behavior; do not add parallel failure/retry layers. Implement only applicable fixes behind independently verified tests. A gateway/output-limit incident reported against old G6/CDPA is a research lead, not proof of a v13 defect until reproduced.
+
+**Gate P3b:** for each issue mark REPRODUCED+FIXED / ALREADY_FIXED / NOT_APPLICABLE / EXTERNAL_OWNER / BLOCKED with recorded SHA, commands, raw logs and an independent REVIEW. Preserve the original feedback ledger statuses as history until their own owners actually reconcile them.
+
 ## Phase 4: Independent acceptance and release decision
 - TEST independently reruns exact binaries and environments; REVIEW inspects code, auth, transport-version logic and failure handling; AUDIT validates evidence/source/soak, rollback and P07 release advisory disposition.
 - Keep **historic P07 release decision** separate from **Code Mode/connection resilience acceptance**. A new Code Mode build cannot inherit old P07 soak. For changed deployed bytes, repeat 12h and authorized deployment/rollback only after gates; otherwise state NOT_MEASURED/BLOCKED.
