@@ -1,7 +1,6 @@
-import { execFile } from 'child_process';
+import { spawn } from 'child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'fs/promises';
-import { promisify } from 'util';
 import path from 'path';
 import sharp from 'sharp';
 
@@ -17,8 +16,10 @@ import { CONTEXT_TOOL_NAMES } from '../context/tool-contract.js';
 import { callDeviceContext, type DeviceContextOptions } from '../context/device-adapter.js';
 import { buildSpawnEnv, decodeUtf8Buffer, resolveExecutable, terminalManager, validateWorkingDirectory } from '../terminal-manager.js';
 import { OutputContinuationStore } from '../utils/output-budget.js';
+import { capturePosixProcessIdentity, terminateShellProcessTree, type ProcessTreeCleanupResult, type ProcessTreeKill } from './process-tree.js';
 
-const execFileAsync = promisify(execFile);
+const MAX_SHELL_CAPTURE_BYTES = 16 * 1024 * 1024;
+const SAFE_PROCESS_SHELLS = new Set(['powershell', 'pwsh', 'cmd', 'bash', 'sh']);
 const MAX_REMOTE_IMAGE_SOURCE_BYTES = 32 * 1024 * 1024;
 const MAX_REMOTE_IMAGE_PREVIEW_BYTES = 32 * 1024;
 const IMAGE_PREVIEW_ATTEMPTS = [
@@ -51,6 +52,8 @@ export interface GatewayToolAdapterOptions {
     observer?: CanonicalObserver;
     allowedRoots?: string[];
     pathValidator?: (requestedPath: string) => Promise<string>;
+    /** Trusted host override for the Windows tree-kill command; never derived from remote tool arguments. */
+    processTreeKill?: ProcessTreeKill;
 }
 
 function configuredGatewayRoots(): string[] {
@@ -94,7 +97,21 @@ function assertSuccess(result: any, toolName: string): any {
     return result;
 }
 
-async function runShell(args: any): Promise<any> {
+function normalizeSafeProcessShell(value: unknown): string | undefined {
+    if (value === undefined) return undefined;
+    const shell = typeof value === 'string' ? value.trim().toLowerCase() : '';
+    if (!SAFE_PROCESS_SHELLS.has(shell)) {
+        throw Object.assign(new Error('shell must be one of: powershell, pwsh, cmd, bash, sh'), {
+            code: 'UNSUPPORTED_SHELL'
+        });
+    }
+    return shell;
+}
+
+async function runShell(
+    args: any,
+    processTreeKill?: ProcessTreeKill
+): Promise<any> {
     const command = String(args.command || '');
     if (!command.trim()) throw new Error('command is required');
     const cwd = String(args.working_directory || process.cwd());
@@ -108,12 +125,19 @@ async function runShell(args: any): Promise<any> {
             stdout: '',
             stderr: `Working directory does not exist or is not a directory: ${cwd}`,
             timedOut: false,
+            stdoutBytes: 0,
+            stderrBytes: 0,
+            stdoutCapturedBytes: 0,
+            stderrCapturedBytes: 0,
             stdoutTruncated: false,
             stderrTruncated: false,
+            sourceTruncated: false,
+            sourceComplete: true,
             stdoutSpillPath: null,
             stderrSpillPath: null,
             stdoutEncodingLoss: false,
-            stderrEncodingLoss: false
+            stderrEncodingLoss: false,
+            _meta: { output: { source_complete: true, source_truncated: false } }
         };
     }
 
@@ -129,64 +153,223 @@ async function runShell(args: any): Promise<any> {
             stdout: '',
             stderr: `Configured shell executable was not found: ${requestedShell}`,
             timedOut: false,
+            stdoutBytes: 0,
+            stderrBytes: 0,
+            stdoutCapturedBytes: 0,
+            stderrCapturedBytes: 0,
             stdoutTruncated: false,
             stderrTruncated: false,
+            sourceTruncated: false,
+            sourceComplete: true,
             stdoutSpillPath: null,
             stderrSpillPath: null,
             stdoutEncodingLoss: false,
-            stderrEncodingLoss: false
+            stderrEncodingLoss: false,
+            _meta: { output: { source_complete: true, source_truncated: false } }
         };
     }
+
     const shellName = path.basename(shell).toLowerCase();
-    const options = {
+    const shellArgs = shellName === 'powershell' || shellName === 'powershell.exe' || shellName === 'pwsh' || shellName === 'pwsh.exe'
+        ? ['-NoProfile', '-NonInteractive', '-Command', command]
+        : shellName === 'cmd' || shellName === 'cmd.exe'
+            ? ['/d', '/s', '/c', command]
+            : ['-lc', command];
+    const spawnOptions: any = {
         cwd,
-        timeout: timeoutMs,
         windowsHide: true,
-        maxBuffer: 1024 * 1024,
-        encoding: 'buffer' as const,
-        env: buildSpawnEnv()
+        env: buildSpawnEnv(),
+        stdio: ['ignore', 'pipe', 'pipe'],
+        ...(process.platform === 'win32' ? {} : { detached: true })
     };
-    const decode = (value: any) => decodeUtf8Buffer(Buffer.isBuffer(value) ? value : Buffer.from(value || ''));
+    if (process.platform === 'win32' && (shellName === 'cmd' || shellName === 'cmd.exe')) {
+        spawnOptions.windowsVerbatimArguments = true;
+    }
+
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let stdoutCapturedBytes = 0;
+    let stderrCapturedBytes = 0;
+    let totalCapturedBytes = 0;
+    let spawnError: any;
+    let timedOut = false;
+
+    const capture = (stream: 'stdout' | 'stderr', value: Buffer | string): void => {
+        const chunk = Buffer.isBuffer(value) ? value : Buffer.from(value);
+        if (stream === 'stdout') stdoutBytes += chunk.length;
+        else stderrBytes += chunk.length;
+
+        // The output continuation store retains at most 16 MiB per adapter.
+        // Drain every chunk from the child, but only keep a bounded prefix for
+        // the caller. Raw byte totals remain exact even after the cap is reached.
+        const remaining = Math.max(0, MAX_SHELL_CAPTURE_BYTES - totalCapturedBytes);
+        const captured = Math.min(remaining, chunk.length);
+        if (captured <= 0) return;
+        const copy = Buffer.from(chunk.subarray(0, captured));
+        if (stream === 'stdout') {
+            stdoutChunks.push(copy);
+            stdoutCapturedBytes += captured;
+        } else {
+            stderrChunks.push(copy);
+            stderrCapturedBytes += captured;
+        }
+        totalCapturedBytes += captured;
+    };
 
     try {
-        const result = shellName === 'powershell' || shellName === 'powershell.exe' || shellName === 'pwsh' || shellName === 'pwsh.exe'
-            ? await execFileAsync(shell, ['-NoProfile', '-NonInteractive', '-Command', command], options)
-            : shellName === 'cmd' || shellName === 'cmd.exe'
-                ? await execFileAsync(shell, ['/d', '/s', '/c', command], { ...options, windowsVerbatimArguments: true })
-                : await execFileAsync(shell, ['-lc', command], options);
-        const stdoutDecoded = decode(result.stdout);
-        const stderrDecoded = decode(result.stderr);
+        const startedAt = Date.now();
+        const child = spawn(shell, shellArgs, spawnOptions);
+        const processTreeRootIdentity = await capturePosixProcessIdentity(child.pid);
+        child.stdout?.on('data', chunk => capture('stdout', chunk));
+        child.stderr?.on('data', chunk => capture('stderr', chunk));
+        child.once('error', error => { spawnError = error; });
+
+        let closeOutcome: { code: number | null; signal: NodeJS.Signals | null } | undefined;
+        const closePromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(resolve => {
+            child.once('close', (code, signal) => {
+                closeOutcome = { code, signal };
+                resolve(closeOutcome);
+            });
+        });
+
+        const execution = await new Promise<{
+            outcome: { code: number | null; signal: NodeJS.Signals | null };
+            timedOut: boolean;
+            cleanup?: ProcessTreeCleanupResult;
+        }>(resolve => {
+            let settled = false;
+            const timeout = setTimeout(() => {
+                if (settled) return;
+                timedOut = true;
+                void terminateShellProcessTree(child, closePromise, processTreeKill, processTreeRootIdentity).then(cleanup => {
+                    if (settled) return;
+                    settled = true;
+                    resolve({
+                        outcome: closeOutcome || { code: child.exitCode, signal: child.signalCode },
+                        timedOut: true,
+                        cleanup
+                    });
+                }).catch(() => {
+                    if (settled) return;
+                    settled = true;
+                    try { child.stdout?.destroy(); } catch {}
+                    try { child.stderr?.destroy(); } catch {}
+                    resolve({
+                        outcome: closeOutcome || { code: child.exitCode, signal: child.signalCode },
+                        timedOut: true,
+                        cleanup: {
+                            terminated: false,
+                            status: 'UNKNOWN',
+                            method: 'cleanup-error',
+                            durationMs: 0,
+                            fallbackPids: [],
+                            pending: true,
+                            recovery: {
+                                platform: process.platform === 'win32' ? 'win32' : 'posix',
+                                ...(process.platform === 'win32' ? {} : { processGroupId: child.pid || 0 }),
+                                rootProcessId: child.pid || 0,
+                                remainingProcessIds: [],
+                                enumerationComplete: false,
+                                retryable: true
+                            }
+                        }
+                    });
+                });
+            }, timeoutMs);
+            timeout.unref?.();
+
+            closePromise.then(outcome => {
+                if (settled || timedOut) return;
+                settled = true;
+                clearTimeout(timeout);
+                resolve({ outcome, timedOut: false });
+            });
+        });
+
+        timedOut = execution.timedOut;
+        const outcome = execution.outcome;
+        const cleanup = execution.cleanup;
+        if (timedOut && cleanup?.terminated !== true) {
+            // Stop retaining bytes if the owned process tree could not be
+            // confirmed dead within the bounded cleanup window.
+            try { child.stdout?.destroy(); } catch {}
+            try { child.stderr?.destroy(); } catch {}
+        }
+
+        const stdoutDecoded = decodeUtf8Buffer(Buffer.concat(stdoutChunks, stdoutCapturedBytes));
+        const stderrDecoded = decodeUtf8Buffer(Buffer.concat(stderrChunks, stderrCapturedBytes));
+        const stdoutTruncated = stdoutBytes > stdoutCapturedBytes;
+        const stderrTruncated = stderrBytes > stderrCapturedBytes;
+        const sourceTruncated = stdoutTruncated || stderrTruncated;
+        const sourceComplete = !sourceTruncated && !timedOut && !spawnError && Number.isInteger(outcome.code);
+        const exitCode = timedOut ? 124 : Number.isInteger(outcome.code) ? outcome.code : 1;
+        const stderr = stderrDecoded.text || (spawnError ? String(spawnError.message || spawnError) : '');
+
         return {
             workingDirectoryResolved: cwd,
             shellResolved: shell,
-            exitCode: 0,
+            shellProcessId: child.pid ?? null,
+            exitCode,
+            ...(spawnError ? { errorCode: String(spawnError.code || 'SHELL_SPAWN_FAILED') } : {}),
+            ...(timedOut ? { errorCode: 'SHELL_TIMEOUT' } : {}),
+            signal: outcome.signal,
             stdout: stdoutDecoded.text,
-            stderr: stderrDecoded.text,
-            timedOut: false,
-            stdoutTruncated: false,
-            stderrTruncated: false,
+            stderr,
+            timedOut,
+            elapsedMs: Date.now() - startedAt,
+            processTreeTerminated: cleanup?.terminated ?? null,
+            cleanupStatus: cleanup?.status ?? 'NOT_REQUIRED',
+            cleanupMethod: cleanup?.method ?? null,
+            cleanupDurationMs: cleanup?.durationMs ?? 0,
+            cleanupPending: cleanup?.pending ?? false,
+            cleanupFallbackPids: cleanup?.fallbackPids ?? [],
+            cleanupRecovery: cleanup?.recovery ?? null,
+            stdoutBytes,
+            stderrBytes,
+            stdoutCapturedBytes,
+            stderrCapturedBytes,
+            stdoutTruncated,
+            stderrTruncated,
+            sourceTruncated,
+            sourceComplete,
             stdoutSpillPath: null,
             stderrSpillPath: null,
             stdoutEncodingLoss: stdoutDecoded.encodingLoss,
-            stderrEncodingLoss: stderrDecoded.encodingLoss
+            stderrEncodingLoss: stderrDecoded.encodingLoss,
+            _meta: {
+                output: {
+                    source_complete: sourceComplete,
+                    source_truncated: sourceTruncated,
+                    stdout_bytes: stdoutBytes,
+                    stderr_bytes: stderrBytes,
+                    cleanup_status: cleanup?.status ?? 'NOT_REQUIRED'
+                }
+            }
         };
     } catch (error: any) {
-        const timedOut = error?.killed === true && Boolean(error?.signal);
-        const stdoutDecoded = decode(error?.stdout);
-        const stderrDecoded = decode(error?.stderr);
         return {
             workingDirectoryResolved: cwd,
             shellResolved: shell,
-            exitCode: timedOut ? 124 : Number.isInteger(error?.code) ? error.code : 1,
-            stdout: stdoutDecoded.text,
-            stderr: stderrDecoded.text || String(error?.message || ''),
-            timedOut: Boolean(timedOut),
+            exitCode: 1,
+            errorCode: String(error?.code || 'SHELL_SPAWN_FAILED'),
+            stdout: '',
+            stderr: String(error?.message || error),
+            timedOut: false,
+            stdoutBytes: 0,
+            stderrBytes: 0,
+            stdoutCapturedBytes: 0,
+            stderrCapturedBytes: 0,
             stdoutTruncated: false,
             stderrTruncated: false,
+            sourceTruncated: false,
+            sourceComplete: false,
             stdoutSpillPath: null,
             stderrSpillPath: null,
-            stdoutEncodingLoss: stdoutDecoded.encodingLoss,
-            stderrEncodingLoss: stderrDecoded.encodingLoss
+            stdoutEncodingLoss: false,
+            stderrEncodingLoss: false,
+            _meta: { output: { source_complete: false, source_truncated: false } }
         };
     }
 }
@@ -199,9 +382,11 @@ export class GatewayToolAdapter {
     private readonly context?: DeviceContextOptions;
     private readonly outputContinuation = new OutputContinuationStore();
     private readonly outputBinding: string;
+    private readonly processTreeKill?: ProcessTreeKill;
 
     constructor(_unusedEngine?: any, options: GatewayToolAdapterOptions = {}) {
         this.observer = options.observer;
+        this.processTreeKill = options.processTreeKill;
         this.context = options.context;
         this.allowedRoots = options.allowedRoots ?? configuredGatewayRoots();
         this.pathValidator = options.pathValidator ?? validatePath;
@@ -386,13 +571,15 @@ export class GatewayToolAdapter {
             });
         }
         if (tool === 'edit_file') return await this.editFile({ ...args, path: await this.guardPath(args.path) });
-        if (tool === 'shell_execute') return await runShell({ ...args, working_directory: await this.guardPath(args.working_directory) });
+        if (tool === 'shell_execute') return await runShell({ ...args, working_directory: await this.guardPath(args.working_directory) }, this.processTreeKill);
         if (tool === 'start_process') {
             const workingDirectory = await this.guardPath(args.working_directory);
+            const shell = normalizeSafeProcessShell(args.shell);
             const result = await dispatch('start_process', {
                 command: args.command,
                 timeout_ms: Number(args.timeout_ms || 10000),
-                working_directory: workingDirectory
+                working_directory: workingDirectory,
+                ...(shell ? { shell } : {})
             });
             return { ...result, pid: parsePid(result), session_id: String(parsePid(result)) };
         }

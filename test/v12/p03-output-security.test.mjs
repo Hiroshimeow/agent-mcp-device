@@ -41,3 +41,24 @@ test('R32 bounded eviction invalidates the oldest cursor instead of spilling to 
   assert.equal(typeof second._meta.output.next_cursor, 'string');
   assert.throws(() => store.continue('shell_execute', firstCursor, 'a'), error => error?.code === 'OUTPUT_CURSOR_INVALID');
 });
+
+test('D009-023 continuation completion preserves source truncation metadata', () => {
+  const store = new OutputContinuationStore({ pageBytes: 32, ttlMs: 1000, maxBufferedBytes: 1024 });
+  let page = store.bound('shell_execute', {
+    stdout: 'E'.repeat(100),
+    stderr: '',
+    stdoutBytes: 140,
+    stdoutCapturedBytes: 100,
+    stdoutTruncated: true,
+    sourceComplete: false,
+    _meta: { output: { source_complete: false, source_truncated: true } }
+  }, 'a');
+  assert.equal(page._meta.output.partial, true);
+  assert.equal(page._meta.output.source_complete, false);
+  while (page._meta.output.partial) {
+    page = store.continue('shell_execute', page._meta.output.next_cursor, 'a');
+  }
+  assert.equal(page._meta.output.complete, true);
+  assert.equal(page._meta.output.source_complete, false);
+  assert.equal(page._meta.output.source_truncated, true);
+});

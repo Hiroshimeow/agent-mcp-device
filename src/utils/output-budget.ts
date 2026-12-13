@@ -192,6 +192,7 @@ export class OutputContinuationStore {
     page._meta = {
       ...(page._meta || {}),
       output: {
+        ...(page._meta?.output || {}),
         partial: !complete,
         complete,
         next_cursor: nextCursor,

@@ -204,8 +204,9 @@ export class MCPDevice {
                         }
                     };
                 },
-                onStatus: async payload => {
+                onStatus: async (payload, connection) => {
                     const record = await identity.loadOrCreate();
+                    if (!connection.isCurrent()) return;
                     await gatewayStatus.update({
                         gatewayUrl,
                         deviceId: record.deviceId,
@@ -220,7 +221,7 @@ export class MCPDevice {
                         usage: payload?.usage || null,
                         schema: payload?.schema || null,
                         usageFreshAt: Date.now()
-                    });
+                    }, connection.isCurrent);
                 }
             });
 

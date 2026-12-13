@@ -27,17 +27,74 @@ export function reconnectDelayMs(attempt: number, random: () => number = Math.ra
     return Math.max(100, Math.min(30_000, Math.round(base * jitter)));
 }
 
+const RETRYABLE_SOCKET_ERROR_CODES = new Set([
+    'ECONNABORTED', 'ECONNREFUSED', 'ECONNRESET', 'EPIPE', 'ETIMEDOUT',
+    'ENETDOWN', 'ENETUNREACH', 'EHOSTDOWN', 'EHOSTUNREACH',
+    'EAI_AGAIN', 'EAI_FAIL', 'ENOTFOUND', 'EADDRNOTAVAIL', 'GATEWAY_STALE_EPOCH'
+]);
+const RETRYABLE_CLOSE_CODES = new Set([1001, 1006, 1011, 1012, 1013, 1014]);
+
+export function isRetryableGatewayConnectionError(error: unknown): boolean {
+    const value = error as { code?: unknown; statusCode?: unknown; status?: unknown; closeCode?: unknown; message?: unknown } | null;
+    if (!value) return false;
+    const code = String(value.code || '').toUpperCase();
+    if (RETRYABLE_SOCKET_ERROR_CODES.has(code)) return true;
+    if (RETRYABLE_CLOSE_CODES.has(Number(value.closeCode))) return true;
+
+    const message = String(value.message || '');
+    const statusMatch = message.match(/(?:unexpected server response|HTTP(?: status)?)\s*:?\s*(\d{3})/i);
+    const status = Number(value.statusCode || value.status || statusMatch?.[1] || 0);
+    if (status === 429 || (status >= 500 && status <= 599 && ![501, 505].includes(status))) return true;
+    return /Gateway socket is not open/i.test(message);
+}
+
 export type GatewayUpdateRequestOutcome =
     { mode: 'detached'; handoff: () => Promise<void> };
 
+export interface GatewayConnectionRetryStatus {
+    /** Consecutive retry number for this GatewayChannel start/reconnect cycle (1-based). */
+    attempt: number;
+    /** Delay before the next connection attempt, bounded by reconnectDelayMs. */
+    delayMs: number;
+    /** Stable error code only; raw server messages and credentials are not exposed. */
+    errorCode: string;
+}
+
+export interface GatewayStatusCallbackContext {
+    /** Monotonic local generation for the socket that produced this status. */
+    generation: number;
+    /** Re-check immediately before committing asynchronous status side effects. */
+    isCurrent: () => boolean;
+}
+
+interface GatewayConnectionContext {
+    generation: number;
+    socket: WebSocket;
+    protocolVersion: number;
+    secureSocket?: tls.TLSSocket;
+    authMode: 'reconnect' | 'enroll' | 'pair';
+    authenticatedDeviceId?: string;
+    connectionEpoch?: string | number;
+    readyResolve?: () => void;
+    readyReject?: (error: Error) => void;
+    lastFailure?: Error;
+    accountLogoutResolve?: (payload: any) => void;
+    accountLogoutReject?: (error: Error) => void;
+    updateInFlight?: string;
+}
+
 export interface GatewayChannelOptions {
     gatewayUrl: string;
+    /** Called synchronously for each retryable cold-start or reconnect failure. */
+    onConnectionRetry?: (status: GatewayConnectionRetryStatus) => void;
     enrollmentToken?: string;
     pairingGrant?: string;
     identity?: GatewayDeviceIdentity;
     proxyAgent?: Agent;
     securityProtocolFloor?: number;
     appCaPem?: string;
+    /** Maximum time to complete the WebSocket authentication handshake. */
+    connectTimeoutMs?: number;
     adapter: Pick<GatewayToolAdapter, 'call'>;
     /** Healthy current capabilities, including optional extensions. */
     capabilities?: () => string[];
@@ -47,7 +104,8 @@ export interface GatewayChannelOptions {
         execution_runtime_generation: string | null;
     };
     agentVersion?: string;
-    onStatus?: (payload: any) => void | Promise<void>;
+    /** Async status handlers must re-check isCurrent after awaits and guard their persisted writes with it. */
+    onStatus?: (payload: any, context: GatewayStatusCallbackContext) => void | Promise<void>;
     onUpdateRequest?: (
         targetVersion: string,
         context: { requestId: string }
@@ -59,25 +117,66 @@ export class GatewayDeviceChannel {
     private heartbeat?: NodeJS.Timeout;
     private shuttingDown = false;
     private identity: GatewayDeviceIdentity;
-    private readyResolve?: () => void;
-    private readyReject?: (error: Error) => void;
+    private connectionGeneration = 0;
+    private connectionContext?: GatewayConnectionContext;
     private reconnectTimer?: NodeJS.Timeout;
+    private retryWaitTimer?: NodeJS.Timeout;
+    private retryWaitResolve?: () => void;
+    private startPromise?: Promise<void>;
+    private startLoopActive = false;
     private reconnectAttempt = 0;
     private authenticatedDeviceId?: string;
     private connectionEpoch?: string | number;
-    private accountLogoutResolve?: (payload: any) => void;
-    private accountLogoutReject?: (error: Error) => void;
     private messageQueue: Promise<void> = Promise.resolve();
     private protocolVersion = PROTOCOL_VERSION;
     private secureSocket?: tls.TLSSocket;
-    private authMode: 'reconnect' | 'enroll' | 'pair' = 'reconnect';
-    private updateInFlight?: string;
     private lastAdvertisedCapabilities?: string;
 
     constructor(private options: GatewayChannelOptions) {
         this.identity = options.identity || new GatewayDeviceIdentity();
     }
 
+    private isCurrentConnection(connection: GatewayConnectionContext): boolean {
+        if (this.connectionContext !== connection || this.connectionGeneration !== connection.generation ||
+            this.socket !== connection.socket) return false;
+        if (connection.protocolVersion === PROTOCOL_VERSION_V2) {
+            return connection.secureSocket
+                ? this.secureSocket === connection.secureSocket
+                : this.secureSocket === undefined;
+        }
+        return true;
+    }
+
+    private isActiveConnection(connection: GatewayConnectionContext): boolean {
+        return this.isCurrentConnection(connection) &&
+            connection.socket.readyState !== WebSocket.CLOSING &&
+            connection.socket.readyState !== WebSocket.CLOSED;
+    }
+
+    private statusCallbackContext(connection: GatewayConnectionContext): GatewayStatusCallbackContext {
+        return {
+            generation: connection.generation,
+            isCurrent: () => this.isActiveConnection(connection)
+        };
+    }
+
+    private retireConnection(connection: GatewayConnectionContext): boolean {
+        if (!this.isCurrentConnection(connection)) return false;
+        this.connectionGeneration += 1;
+        this.connectionContext = undefined;
+        this.socket = undefined;
+        this.secureSocket = undefined;
+        this.authenticatedDeviceId = undefined;
+        this.connectionEpoch = undefined;
+        this.lastAdvertisedCapabilities = undefined;
+        connection.readyResolve = undefined;
+        connection.readyReject = undefined;
+        connection.accountLogoutResolve = undefined;
+        connection.accountLogoutReject?.(new Error('Gateway connection closed before account logout completed.'));
+        connection.accountLogoutReject = undefined;
+        this.stopHeartbeat();
+        return true;
+    }
 
     private currentCapabilities(): string[] {
         try {
@@ -96,25 +195,26 @@ export class GatewayDeviceChannel {
     }
 
     /** Uses the existing authenticated v11 capability_sync frame. No reconnect. */
-    updateCapabilities(): boolean {
-        if (!this.authenticatedDeviceId || this.connectionEpoch === undefined ||
-            !this.socket || this.socket.readyState !== WebSocket.OPEN) return false;
+    updateCapabilities(connection = this.connectionContext): boolean {
+        if (!connection || !this.isCurrentConnection(connection) ||
+            !connection.authenticatedDeviceId || connection.connectionEpoch === undefined ||
+            connection.socket.readyState !== WebSocket.OPEN) return false;
         const capabilities = this.currentCapabilities();
         const serialized = JSON.stringify(capabilities);
         if (serialized === this.lastAdvertisedCapabilities) return false;
         try {
             this.send({
-                protocol_version: this.protocolVersion,
+                protocol_version: connection.protocolVersion,
                 type: 'capability_sync',
-                device_id: this.authenticatedDeviceId,
-                connection_epoch: this.connectionEpoch,
+                device_id: connection.authenticatedDeviceId,
+                connection_epoch: connection.connectionEpoch,
                 timestamp: Date.now(),
                 payload: {
                     capabilities,
                     agent_version: this.options.agentVersion || 'mcp-device-1',
                     package_version: VERSION
                 }
-            });
+            }, connection);
             this.lastAdvertisedCapabilities = serialized;
             return true;
         } catch {
@@ -136,12 +236,87 @@ export class GatewayDeviceChannel {
         };
     }
 
-    async start(): Promise<void> {
+    start(): Promise<void> {
+        if (this.startPromise) return this.startPromise;
+        if (this.shuttingDown) return Promise.resolve();
+        const existing = this.connectionContext;
+        if (existing && this.isActiveConnection(existing) &&
+            existing.socket.readyState === WebSocket.OPEN && existing.authenticatedDeviceId) {
+            return Promise.resolve();
+        }
+
+        this.startLoopActive = true;
+        const running = this.startWithRetry();
+        const tracked = running.finally(() => {
+            if (this.startPromise === tracked) this.startPromise = undefined;
+            this.startLoopActive = false;
+        });
+        this.startPromise = tracked;
+        return tracked;
+    }
+
+    /**
+     * This is a long-running daemon connection owner: retry transient failures
+     * until stop(), rather than exiting during a temporary Gateway outage.
+     * Each handshake has a finite timeout and reconnectDelayMs caps each wait
+     * at 30 seconds. Every retry is observable through a bounded status event
+     * and a credential-free warning log.
+     */
+    private async startWithRetry(): Promise<void> {
+        let attempt = 0;
+        while (!this.shuttingDown) {
+            try {
+                await this.connectOnce();
+                return;
+            } catch (error) {
+                if (this.shuttingDown) return;
+                if (!isRetryableGatewayConnectionError(error)) throw error;
+                const delayMs = reconnectDelayMs(attempt);
+                const errorCode = String((error as { code?: unknown })?.code || 'GATEWAY_CONNECTION_FAILED').slice(0, 64);
+                const status: GatewayConnectionRetryStatus = {
+                    attempt: attempt + 1,
+                    delayMs,
+                    errorCode
+                };
+                try {
+                    this.options.onConnectionRetry?.(status);
+                } catch {
+                    // An observer must never become a second failure source for the connection owner.
+                }
+                console.warn(
+                    `[mcp-device] Gateway connection failed; retrying in ${delayMs}ms`,
+                    { attempt: status.attempt, errorCode }
+                );
+                await this.waitForRetry(delayMs);
+                attempt += 1;
+            }
+        }
+    }
+
+    private waitForRetry(delayMs: number): Promise<void> {
+        if (this.shuttingDown) return Promise.resolve();
+        return new Promise(resolve => {
+            this.retryWaitResolve = resolve;
+            this.retryWaitTimer = setTimeout(() => {
+                this.retryWaitTimer = undefined;
+                this.retryWaitResolve = undefined;
+                resolve();
+            }, delayMs);
+        });
+    }
+
+    private async connectOnce(): Promise<void> {
+        const generation = ++this.connectionGeneration;
+        this.connectionContext = undefined;
+        this.socket = undefined;
+        this.secureSocket = undefined;
         this.authenticatedDeviceId = undefined;
         this.connectionEpoch = undefined;
         this.lastAdvertisedCapabilities = undefined;
         this.messageQueue = Promise.resolve();
+
         const record = await this.identity.loadOrCreate();
+        if (this.shuttingDown || generation !== this.connectionGeneration) return;
         this.protocolVersion = Number(this.options.securityProtocolFloor || 1) >= 2 ? PROTOCOL_VERSION_V2 : PROTOCOL_VERSION;
         if (this.protocolVersion === PROTOCOL_VERSION_V2 && !String(this.options.appCaPem || '').trim()) {
             throw new Error('Protocol v2 requires a provisioned gateway application CA.');
@@ -154,40 +329,91 @@ export class GatewayDeviceChannel {
                 ...(credential ? { headers: { authorization: `Bearer ${credential}` } } : {}),
                 ...webSocketOptions
             });
+        const connection: GatewayConnectionContext = {
+            generation,
+            socket,
+            protocolVersion: this.protocolVersion,
+            authMode: 'reconnect'
+        };
+        this.connectionContext = connection;
         this.socket = socket;
         const ready = new Promise<void>((resolve, reject) => {
-            this.readyResolve = resolve;
-            this.readyReject = reject;
+            connection.readyResolve = resolve;
+            connection.readyReject = reject;
         });
-        if (this.protocolVersion === PROTOCOL_VERSION_V2) {
-            socket.once('open', () => this.startV2Transport().catch(error => this.fail(error)));
+        const connectTimeoutMs = Math.max(100, Math.min(60_000, Number(this.options.connectTimeoutMs || 15_000)));
+        const connectTimeout = setTimeout(() => {
+            const error = Object.assign(new Error(`Gateway connection/authentication timed out after ${connectTimeoutMs}ms`), {
+                code: 'ETIMEDOUT'
+            });
+            this.fail(error, connection);
+        }, connectTimeoutMs);
+
+        if (connection.protocolVersion === PROTOCOL_VERSION_V2) {
+            socket.once('open', () => {
+                if (this.isCurrentConnection(connection)) {
+                    this.startV2Transport(connection).catch(error => {
+                        if (this.isCurrentConnection(connection)) this.fail(error, connection);
+                    });
+                }
+            });
         } else {
-            socket.once('open', () => this.sendHello().catch(error => this.fail(error)));
+            socket.once('open', () => {
+                if (this.isCurrentConnection(connection)) {
+                    this.sendHello(connection).catch(error => {
+                        if (this.isCurrentConnection(connection)) this.fail(error, connection);
+                    });
+                }
+            });
             socket.on('message', raw => {
+                if (!this.isActiveConnection(connection)) return;
                 this.messageQueue = this.messageQueue
-                    .then(() => this.handleMessage(raw.toString()))
-                    .catch(error => this.fail(error));
+                    .then(() => this.isActiveConnection(connection)
+                        ? this.handleMessage(raw.toString(), connection)
+                        : undefined)
+                    .catch(error => {
+                        if (this.isActiveConnection(connection)) this.fail(error, connection);
+                    });
             });
         }
-        socket.once('error', error => this.fail(error));
+        socket.once('error', error => {
+            if (this.isCurrentConnection(connection)) this.fail(error, connection);
+        });
         socket.once('close', (code, reason) => {
+            if (!this.isCurrentConnection(connection)) return;
             this.stopHeartbeat();
             const reasonText = reason.toString();
-            const forgotten = code === 4003 && /(?:unknown or revoked device|revoked device|device revoked)/i.test(reasonText);
-            const error: Error & { code?: string } = new Error(`Gateway connection closed (${code}): ${reasonText}`);
-            if (forgotten) error.code = 'DEVICE_FORGOTTEN';
-            if (!this.shuttingDown && this.readyReject) {
-                this.fail(error);
-            } else if (!this.shuttingDown && !forgotten) {
-                this.scheduleReconnect();
+            const forgotten = (code === 4003 && /(?:unknown or revoked device|revoked device|device revoked)/i.test(reasonText)) || code === 4004;
+            const closeError: Error & { code?: string; closeCode?: number } = new Error(`Gateway connection closed (${code}): ${reasonText}`);
+            closeError.closeCode = code;
+            if (forgotten) closeError.code = 'DEVICE_FORGOTTEN';
+            else if (code === 4003 || code === 4000 || code === 4002) closeError.code = 'GATEWAY_AUTH_REJECTED';
+            // 4001 means this identity was replaced by another connection. Retrying
+            // can create two competing channel owners, so it is deliberately terminal.
+            else if (code === 4001) closeError.code = 'GATEWAY_CONNECTION_REPLACED';
+            const error = connection.lastFailure || closeError;
+            connection.lastFailure = undefined;
+            if (!this.shuttingDown && connection.readyReject) {
+                this.fail(error, connection);
+                return;
+            }
+            const shouldReconnect = !this.shuttingDown &&
+                (!this.startLoopActive || Boolean(connection.authenticatedDeviceId)) &&
+                isRetryableGatewayConnectionError(error);
+            if (this.retireConnection(connection) && shouldReconnect) {
+                this.scheduleReconnect(this.connectionGeneration);
             }
         });
-        await ready;
+        try {
+            await ready;
+        } finally {
+            clearTimeout(connectTimeout);
+        }
     }
 
-    private async startV2Transport(): Promise<void> {
-        const socket = this.socket;
-        if (!socket || socket.readyState !== WebSocket.OPEN) throw new Error('Gateway socket is not open');
+    private async startV2Transport(connection: GatewayConnectionContext): Promise<void> {
+        const socket = connection.socket;
+        if (!this.isCurrentConnection(connection) || socket.readyState !== WebSocket.OPEN) return;
         if (socket.protocol !== DEVICE_INNER_TLS_SUBPROTOCOL) {
             throw new Error('Gateway did not negotiate the required v2 inner TLS subprotocol.');
         }
@@ -196,24 +422,38 @@ export class GatewayDeviceChannel {
             ca: String(this.options.appCaPem || ''),
             servername: url.hostname
         });
+        connection.secureSocket = secure;
         this.secureSocket = secure;
         const parser = createJsonFrameParser({
             onMessage: message => {
+                if (!this.isActiveConnection(connection)) return;
                 this.messageQueue = this.messageQueue
-                    .then(() => this.handleMessage(message))
-                    .catch(error => this.fail(error));
+                    .then(() => this.isActiveConnection(connection)
+                        ? this.handleMessage(message, connection)
+                        : undefined)
+                    .catch(error => {
+                        if (this.isActiveConnection(connection)) this.fail(error, connection);
+                    });
             }
         });
         secure.on('data', chunk => {
+            if (!this.isActiveConnection(connection)) return;
             try { parser.push(chunk); }
-            catch (error: any) { this.fail(error instanceof Error ? error : new Error(String(error))); }
+            catch (error: any) {
+                if (this.isActiveConnection(connection)) {
+                    this.fail(error instanceof Error ? error : new Error(String(error)), connection);
+                }
+            }
         });
-        secure.once('error', error => this.fail(error));
+        secure.once('error', error => {
+            if (this.isCurrentConnection(connection)) this.fail(error, connection);
+        });
         await new Promise<void>((resolve, reject) => {
             secure.once('secureConnect', resolve);
             secure.once('error', reject);
         });
-        await this.sendHelloV2();
+        if (!this.isActiveConnection(connection)) return;
+        await this.sendHelloV2(connection);
     }
 
     async stop(): Promise<void> {
@@ -221,11 +461,34 @@ export class GatewayDeviceChannel {
         this.stopHeartbeat();
         if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
         this.reconnectTimer = undefined;
-        const secure = this.secureSocket;
+        if (this.retryWaitTimer) clearTimeout(this.retryWaitTimer);
+        this.retryWaitTimer = undefined;
+        const resolveRetry = this.retryWaitResolve;
+        this.retryWaitResolve = undefined;
+        resolveRetry?.();
+
+        const connection = this.connectionContext;
+        this.connectionGeneration += 1;
+        this.connectionContext = undefined;
+        const rejectReady = connection?.readyReject;
+        if (connection) {
+            connection.readyResolve = undefined;
+            connection.readyReject = undefined;
+            connection.accountLogoutResolve = undefined;
+            connection.accountLogoutReject?.(new Error('Gateway channel stopped during account logout.'));
+            connection.accountLogoutReject = undefined;
+        }
+        rejectReady?.(Object.assign(new Error('Gateway channel stopped during connection startup'), {
+            code: 'GATEWAY_CHANNEL_STOPPED'
+        }));
+
+        const secure = connection?.secureSocket || this.secureSocket;
         this.secureSocket = undefined;
         if (secure && !secure.destroyed) secure.destroy();
-        const socket = this.socket;
+        const socket = connection?.socket || this.socket;
         this.socket = undefined;
+        this.authenticatedDeviceId = undefined;
+        this.connectionEpoch = undefined;
         if (!socket || socket.readyState === WebSocket.CLOSED) return;
         await new Promise<void>(resolve => {
             const timer = setTimeout(() => {
@@ -240,12 +503,13 @@ export class GatewayDeviceChannel {
         });
     }
 
-    private async sendHello(): Promise<void> {
+    private async sendHello(connection: GatewayConnectionContext): Promise<void> {
         const record = await this.identity.loadOrCreate();
+        if (!this.isActiveConnection(connection)) return;
         const pairing = record.enrolled && Boolean(this.options.pairingGrant);
         const enrolling = !record.enrolled && Boolean(this.options.pairingGrant || this.options.enrollmentToken);
         this.send({
-            protocol_version: PROTOCOL_VERSION,
+            protocol_version: connection.protocolVersion,
             type: pairing ? 'pair_hello' : enrolling ? 'enroll_hello' : 'auth_hello',
             device_id: record.deviceId,
             timestamp: Date.now(),
@@ -260,17 +524,18 @@ export class GatewayDeviceChannel {
                 ...this.runtimePayload(),
                 ...(enrolling || pairing ? { public_key_pem: record.publicKeyPem } : {})
             }
-        });
+        }, connection);
     }
 
-    private async sendHelloV2(): Promise<void> {
+    private async sendHelloV2(connection: GatewayConnectionContext): Promise<void> {
         const record = await this.identity.loadOrCreate();
+        if (!this.isActiveConnection(connection)) return;
         const pairing = record.enrolled && Boolean(this.options.pairingGrant);
         const enrolling = !record.enrolled && Boolean(this.options.pairingGrant || this.options.enrollmentToken);
-        this.authMode = pairing ? 'pair' : enrolling ? 'enroll' : 'reconnect';
+        connection.authMode = pairing ? 'pair' : enrolling ? 'enroll' : 'reconnect';
         const grant = pairing || enrolling ? String(this.options.pairingGrant || this.options.enrollmentToken || '') : '';
         this.send({
-            protocol_version: PROTOCOL_VERSION_V2,
+            protocol_version: connection.protocolVersion,
             type: pairing ? 'pair_hello' : enrolling ? 'enroll_hello' : 'auth_hello',
             device_id: record.deviceId,
             timestamp: Date.now(),
@@ -285,109 +550,157 @@ export class GatewayDeviceChannel {
                 ...this.runtimePayload(),
                 ...(pairing || enrolling ? { public_key_pem: record.publicKeyPem, enrollment_grant: grant } : {})
             }
-        });
+        }, connection);
     }
 
-    private async handleMessage(raw: string | any): Promise<void> {
+    private async handleMessage(raw: string | any, connection: GatewayConnectionContext): Promise<void> {
+        if (!this.isActiveConnection(connection)) return;
         const message = typeof raw === 'string' ? JSON.parse(raw) : raw;
-        if (message?.protocol_version !== this.protocolVersion) throw new Error('Unsupported gateway protocol version');
+        if (message?.protocol_version !== connection.protocolVersion) throw new Error('Unsupported gateway protocol version');
+
+        let identityRecord: Awaited<ReturnType<GatewayDeviceIdentity['loadOrCreate']>> | undefined;
         if (['auth_challenge', 'auth_ok', 'tool_call', 'device_update'].includes(String(message?.type || ''))) {
-            const record = await this.identity.loadOrCreate();
-            if (String(message?.device_id || '') !== record.deviceId) throw new Error('Gateway message device_id mismatch');
+            identityRecord = await this.identity.loadOrCreate();
+            if (!this.isActiveConnection(connection)) return;
+            if (String(message?.device_id || '') !== identityRecord.deviceId) throw new Error('Gateway message device_id mismatch');
         }
+
         if (message.type === 'auth_challenge') {
             const nonce = String(message.payload?.nonce || '');
             if (!nonce) throw new Error('Gateway authentication challenge is missing a nonce');
-            const record = await this.identity.loadOrCreate();
-            if (this.protocolVersion === PROTOCOL_VERSION_V2) {
+            const record = identityRecord || await this.identity.loadOrCreate();
+            if (!this.isActiveConnection(connection)) return;
+
+            if (connection.protocolVersion === PROTOCOL_VERSION_V2) {
                 const mode = String(message.payload?.mode || '');
-                if (mode !== this.authMode) throw new Error('Gateway authentication challenge mode mismatch');
+                if (mode !== connection.authMode) throw new Error('Gateway authentication challenge mode mismatch');
                 const nonceBytes = Buffer.from(nonce, 'base64url');
                 if (nonceBytes.length !== 32) throw new Error('Gateway v2 authentication challenge nonce must be exactly 32 bytes');
-                if (!this.secureSocket) throw new Error('Gateway v2 inner TLS socket is unavailable');
-                const exporter = exportDeviceAuthKeyingMaterial(this.secureSocket, record.deviceId, this.authMode);
-                const grant = this.authMode === 'reconnect' ? null : String(this.options.pairingGrant || this.options.enrollmentToken || '');
+                const secure = connection.secureSocket;
+                if (!secure || secure.destroyed) throw new Error('Gateway v2 inner TLS socket is unavailable');
+                const exporter = exportDeviceAuthKeyingMaterial(secure, record.deviceId, connection.authMode);
+                const grant = connection.authMode === 'reconnect' ? null : String(this.options.pairingGrant || this.options.enrollmentToken || '');
+                const signature = await this.identity.signChallengeV2({
+                    mode: connection.authMode,
+                    nonce: nonceBytes,
+                    exporter,
+                    grant
+                });
+                if (!this.isActiveConnection(connection)) return;
                 this.send({
-                    protocol_version: PROTOCOL_VERSION_V2,
+                    protocol_version: connection.protocolVersion,
                     type: 'auth_response',
                     device_id: record.deviceId,
                     timestamp: Date.now(),
-                    payload: {
-                        signature: await this.identity.signChallengeV2({ mode: this.authMode, nonce: nonceBytes, exporter, grant })
-                    }
-                });
+                    payload: { signature }
+                }, connection);
                 return;
             }
+
+            const signature = await this.identity.signChallenge(nonce);
+            if (!this.isActiveConnection(connection)) return;
             this.send({
-                protocol_version: PROTOCOL_VERSION,
+                protocol_version: connection.protocolVersion,
                 type: 'auth_response',
                 device_id: record.deviceId,
                 timestamp: Date.now(),
-                payload: { signature: await this.identity.signChallenge(nonce) }
-            });
+                payload: { signature }
+            }, connection);
             return;
         }
+
         if (message.type === 'auth_ok') {
-            if (message.connection_epoch === undefined || message.connection_epoch === null || String(message.connection_epoch).trim() === '') throw new Error('Gateway auth_ok is missing connection_epoch');
-            const record = await this.identity.loadOrCreate();
+            if (message.connection_epoch === undefined || message.connection_epoch === null ||
+                String(message.connection_epoch).trim() === '') {
+                throw new Error('Gateway auth_ok is missing connection_epoch');
+            }
+            const record = identityRecord || await this.identity.loadOrCreate();
+            if (!this.isActiveConnection(connection)) return;
+            await this.identity.markEnrolled();
+            if (!this.isActiveConnection(connection)) return;
+
+            connection.authenticatedDeviceId = record.deviceId;
+            connection.connectionEpoch = message.connection_epoch;
             this.authenticatedDeviceId = record.deviceId;
             this.connectionEpoch = message.connection_epoch;
-            await this.identity.markEnrolled();
             this.options.pairingGrant = undefined;
-            if (this.options.onStatus && message.payload) await this.options.onStatus(message.payload);
-            this.updateCapabilities();
-            this.startHeartbeat();
+
+            if (this.options.onStatus && message.payload) {
+                await this.options.onStatus(message.payload, this.statusCallbackContext(connection));
+                if (!this.isActiveConnection(connection)) return;
+            }
+            if (!this.isActiveConnection(connection)) return;
+            this.updateCapabilities(connection);
+            this.startHeartbeat(connection);
             this.reconnectAttempt = 0;
-            this.readyResolve?.();
-            this.readyResolve = undefined;
-            this.readyReject = undefined;
+            connection.readyResolve?.();
+            connection.readyResolve = undefined;
+            connection.readyReject = undefined;
             return;
         }
+
         if (message.type === 'status_snapshot') {
-            if (this.connectionEpoch === undefined || this.authenticatedDeviceId === undefined) return;
-            if (String(message.connection_epoch) !== String(this.connectionEpoch)) return;
-            if (this.options.onStatus && message.payload) await this.options.onStatus(message.payload);
-            if (message.payload?.account?.connected === false && this.accountLogoutResolve) {
-                this.accountLogoutResolve(message.payload);
-                this.accountLogoutResolve = undefined;
-                this.accountLogoutReject = undefined;
+            if (!this.isActiveConnection(connection) ||
+                connection.connectionEpoch === undefined || connection.authenticatedDeviceId === undefined) return;
+            if (String(message.connection_epoch) !== String(connection.connectionEpoch)) return;
+            if (this.options.onStatus && message.payload) {
+                await this.options.onStatus(message.payload, this.statusCallbackContext(connection));
+                if (!this.isActiveConnection(connection)) return;
+            }
+            if (message.payload?.account?.connected === false && connection.accountLogoutResolve) {
+                connection.accountLogoutResolve(message.payload);
+                connection.accountLogoutResolve = undefined;
+                connection.accountLogoutReject = undefined;
             }
             return;
         }
+
         if (message.type === 'device_update') {
-            if (this.connectionEpoch === undefined || this.authenticatedDeviceId === undefined) throw new Error('Gateway device_update arrived before authentication');
-            if (String(message.connection_epoch) !== String(this.connectionEpoch)) throw new Error('Gateway device_update connection_epoch mismatch');
-            void this.handleUpdateRequest(message);
+            if (connection.connectionEpoch === undefined || connection.authenticatedDeviceId === undefined) {
+                throw new Error('Gateway device_update arrived before authentication');
+            }
+            if (String(message.connection_epoch) !== String(connection.connectionEpoch)) {
+                throw Object.assign(new Error('Gateway device_update connection_epoch mismatch'), { code: 'GATEWAY_STALE_EPOCH' });
+            }
+            void this.handleUpdateRequest(message, connection);
             return;
         }
+
         if (message.type !== 'tool_call') return;
-        if (this.connectionEpoch === undefined || this.authenticatedDeviceId === undefined) throw new Error('Gateway tool_call arrived before authentication');
-        if (String(message.connection_epoch) !== String(this.connectionEpoch)) throw new Error('Gateway tool_call connection_epoch mismatch');
-        this.dispatchToolCall(message);
+        if (connection.connectionEpoch === undefined || connection.authenticatedDeviceId === undefined) {
+            throw new Error('Gateway tool_call arrived before authentication');
+        }
+        if (String(message.connection_epoch) !== String(connection.connectionEpoch)) {
+            throw Object.assign(new Error('Gateway tool_call connection_epoch mismatch'), { code: 'GATEWAY_STALE_EPOCH' });
+        }
+        this.dispatchToolCall(message, connection);
     }
 
     async logoutAccount(timeoutMs = 5000): Promise<any> {
-        if (!this.socket || this.socket.readyState !== WebSocket.OPEN || this.connectionEpoch === undefined || !this.authenticatedDeviceId) {
+        const connection = this.connectionContext;
+        if (!connection || !this.isCurrentConnection(connection) ||
+            connection.socket.readyState !== WebSocket.OPEN ||
+            connection.connectionEpoch === undefined || !connection.authenticatedDeviceId) {
             throw new Error('Gateway device is not authenticated.');
         }
-        if (this.accountLogoutResolve) throw new Error('Account logout is already pending.');
+        if (connection.accountLogoutResolve) throw new Error('Account logout is already pending.');
         const result = new Promise<any>((resolve, reject) => {
-            this.accountLogoutResolve = resolve;
-            this.accountLogoutReject = reject;
+            connection.accountLogoutResolve = resolve;
+            connection.accountLogoutReject = reject;
         });
         this.send({
-            protocol_version: this.protocolVersion,
+            protocol_version: connection.protocolVersion,
             type: 'account_logout',
-            device_id: this.authenticatedDeviceId,
-            connection_epoch: this.connectionEpoch,
+            device_id: connection.authenticatedDeviceId,
+            connection_epoch: connection.connectionEpoch,
             timestamp: Date.now(),
             payload: {}
-        });
+        }, connection);
         const timer = setTimeout(() => {
-            if (!this.accountLogoutReject) return;
-            const reject = this.accountLogoutReject;
-            this.accountLogoutResolve = undefined;
-            this.accountLogoutReject = undefined;
+            if (!connection.accountLogoutReject) return;
+            const reject = connection.accountLogoutReject;
+            connection.accountLogoutResolve = undefined;
+            connection.accountLogoutReject = undefined;
             reject(new Error('Timed out waiting for account logout status.'));
         }, timeoutMs);
         try { return await result; }
@@ -398,17 +711,19 @@ export class GatewayDeviceChannel {
         requestId: string,
         targetVersion: string,
         state: 'accepted' | 'failed',
-        extra: any = {}
+        extra: any = {},
+        connection = this.connectionContext
     ): any {
-        if (this.connectionEpoch === undefined || !this.authenticatedDeviceId) {
+        if (!connection || !this.isCurrentConnection(connection) ||
+            connection.connectionEpoch === undefined || !connection.authenticatedDeviceId) {
             throw new Error('Gateway update status cannot be sent before authentication.');
         }
         return {
-            protocol_version: this.protocolVersion,
+            protocol_version: connection.protocolVersion,
             type: 'device_update_status',
             request_id: requestId,
-            device_id: this.authenticatedDeviceId,
-            connection_epoch: this.connectionEpoch,
+            device_id: connection.authenticatedDeviceId,
+            connection_epoch: connection.connectionEpoch,
             timestamp: Date.now(),
             payload: { state, target_version: targetVersion, package_version: VERSION, ...extra }
         };
@@ -418,10 +733,11 @@ export class GatewayDeviceChannel {
         requestId: string,
         targetVersion: string,
         state: 'accepted' | 'failed',
-        extra: any = {}
+        extra: any = {},
+        connection = this.connectionContext
     ): void {
         try {
-            this.send(this.updateStatusMessage(requestId, targetVersion, state, extra));
+            this.send(this.updateStatusMessage(requestId, targetVersion, state, extra, connection), connection);
         } catch {
             // Best-effort path used only when the socket may already be closing.
         }
@@ -431,9 +747,10 @@ export class GatewayDeviceChannel {
         requestId: string,
         targetVersion: string,
         state: 'accepted' | 'failed',
-        extra: any = {}
+        extra: any = {},
+        connection = this.connectionContext
     ): Promise<void> {
-        await this.sendFlushed(this.updateStatusMessage(requestId, targetVersion, state, extra));
+        await this.sendFlushed(this.updateStatusMessage(requestId, targetVersion, state, extra, connection), connection);
     }
 
     async reportUpdateFailure(
@@ -449,8 +766,9 @@ export class GatewayDeviceChannel {
         });
     }
 
-    private async handleUpdateRequest(message: any): Promise<void> {
-        if (this.connectionEpoch === undefined || !this.authenticatedDeviceId) return;
+    private async handleUpdateRequest(message: any, connection: GatewayConnectionContext): Promise<void> {
+        if (!this.isActiveConnection(connection) ||
+            connection.connectionEpoch === undefined || !connection.authenticatedDeviceId) return;
         const requestId = String(message.request_id || '').trim();
         const targetVersion = String(message.payload?.target_version || '').trim();
 
@@ -458,25 +776,26 @@ export class GatewayDeviceChannel {
             this.sendUpdateStatus(requestId, targetVersion, 'failed', {
                 code: 'DEVICE_UPDATE_UNSUPPORTED',
                 message: 'Device update request is unsupported or invalid.'
-            });
+            }, connection);
             return;
         }
 
-        if (this.updateInFlight) {
-            if (this.updateInFlight !== requestId) {
+        if (connection.updateInFlight) {
+            if (connection.updateInFlight !== requestId) {
                 this.sendUpdateStatus(requestId, targetVersion, 'failed', {
                     code: 'DEVICE_UPDATE_IN_PROGRESS',
                     message: 'Another MCP Device update is already in progress.'
-                });
+                }, connection);
             }
             return;
         }
 
-        this.updateInFlight = requestId;
+        connection.updateInFlight = requestId;
         try {
             // Pre-stage and verify the target before acknowledging the update.
             // If this throws, the currently running device stays healthy.
             const outcome = await this.options.onUpdateRequest(targetVersion, { requestId });
+            if (!this.isActiveConnection(connection)) return;
             if (!outcome || outcome.mode !== 'detached') {
                 throw Object.assign(
                     new Error('Device update handler did not provide a detached handoff.'),
@@ -486,52 +805,58 @@ export class GatewayDeviceChannel {
 
             // Do not tear down the socket until the gateway has accepted
             // the frame into the transport write path.
-            await this.sendUpdateStatusFlushed(requestId, targetVersion, 'accepted');
+            await this.sendUpdateStatusFlushed(requestId, targetVersion, 'accepted', {}, connection);
+            if (!this.isActiveConnection(connection)) return;
             await outcome.handoff();
             return;
         } catch (error: any) {
+            if (!this.isActiveConnection(connection)) return;
             this.sendUpdateStatus(requestId, targetVersion, 'failed', {
                 code: String(error?.code || 'DEVICE_UPDATE_FAILED').slice(0, 64),
                 message: String(error?.message || error).slice(0, 240)
-            });
+            }, connection);
         } finally {
-            if (this.updateInFlight === requestId) this.updateInFlight = undefined;
+            if (connection.updateInFlight === requestId) connection.updateInFlight = undefined;
         }
     }
 
-    private dispatchToolCall(message: any): void {
-        void this.handleToolCall(message).catch(error => {
-            if (!this.shuttingDown) this.fail(error instanceof Error ? error : new Error(String(error)));
+    private dispatchToolCall(message: any, connection: GatewayConnectionContext): void {
+        void this.handleToolCall(message, connection).catch(error => {
+            if (!this.shuttingDown && this.isActiveConnection(connection)) {
+                this.fail(error instanceof Error ? error : new Error(String(error)), connection);
+            }
         });
     }
 
-    private async handleToolCall(message: any): Promise<void> {
-        if (this.connectionEpoch === undefined || !this.authenticatedDeviceId) throw new Error('Gateway tool_call arrived before authentication');
+    private async handleToolCall(message: any, connection: GatewayConnectionContext): Promise<void> {
+        if (!this.isActiveConnection(connection) ||
+            connection.connectionEpoch === undefined || !connection.authenticatedDeviceId) {
+            throw new Error('Gateway tool_call arrived before authentication');
+        }
         const requestId = String(message.request_id || '');
         const tool = String(message.payload?.tool || '');
-        const deviceId = this.authenticatedDeviceId;
-        const connectionEpoch = this.connectionEpoch;
-        const socket = this.socket;
-        const connectionIsCurrent = () => Boolean(
-            socket && socket.readyState === WebSocket.OPEN && this.socket === socket &&
-            this.authenticatedDeviceId === deviceId && String(this.connectionEpoch) === String(connectionEpoch)
-        );
+        const deviceId = connection.authenticatedDeviceId;
+        const connectionEpoch = connection.connectionEpoch;
+        const connectionIsCurrent = () => this.isActiveConnection(connection) &&
+            connection.socket.readyState === WebSocket.OPEN &&
+            connection.authenticatedDeviceId === deviceId &&
+            String(connection.connectionEpoch) === String(connectionEpoch);
         try {
             const result = await this.options.adapter.call(tool, message.payload?.arguments || {});
             if (!connectionIsCurrent()) return;
             this.send({
-                protocol_version: this.protocolVersion,
+                protocol_version: connection.protocolVersion,
                 type: 'tool_result',
                 request_id: requestId,
                 device_id: deviceId,
                 connection_epoch: connectionEpoch,
                 timestamp: Date.now(),
                 payload: result
-            });
+            }, connection);
         } catch (error: any) {
             if (!connectionIsCurrent()) return;
             this.send({
-                protocol_version: this.protocolVersion,
+                protocol_version: connection.protocolVersion,
                 type: 'tool_error',
                 request_id: requestId,
                 device_id: deviceId,
@@ -541,33 +866,43 @@ export class GatewayDeviceChannel {
                     message: String(error?.message || error),
                     code: String(error?.code || 'REMOTE_DEVICE_ERROR').slice(0, 64)
                 }
-            });
+            }, connection);
         }
     }
 
-    private scheduleReconnect(): void {
-        if (this.shuttingDown || this.reconnectTimer) return;
+    private scheduleReconnect(expectedGeneration: number): void {
+        if (this.shuttingDown || this.reconnectTimer || this.connectionContext) return;
         const delay = reconnectDelayMs(this.reconnectAttempt);
         this.reconnectAttempt += 1;
         this.reconnectTimer = setTimeout(() => {
             this.reconnectTimer = undefined;
-            this.start().catch(() => this.scheduleReconnect());
+            if (this.shuttingDown || this.connectionContext ||
+                this.connectionGeneration !== expectedGeneration) return;
+            this.start().catch(error => {
+                if (!this.shuttingDown) {
+                    console.error('Gateway reconnect stopped after a terminal connection error:', error?.message || error);
+                }
+            });
         }, delay);
         this.reconnectTimer.unref?.();
     }
 
-    private startHeartbeat(): void {
+    private startHeartbeat(connection: GatewayConnectionContext): void {
         this.stopHeartbeat();
-        this.heartbeat = setInterval(async () => {
-            this.updateCapabilities();
-            const record = await this.identity.loadOrCreate();
+        this.heartbeat = setInterval(() => {
+            if (!this.isActiveConnection(connection) ||
+                connection.socket.readyState !== WebSocket.OPEN ||
+                !connection.authenticatedDeviceId || connection.connectionEpoch === undefined) return;
+            this.updateCapabilities(connection);
+            if (!this.isActiveConnection(connection)) return;
             this.send({
-                protocol_version: this.protocolVersion,
+                protocol_version: connection.protocolVersion,
                 type: 'heartbeat',
-                device_id: record.deviceId,
+                device_id: connection.authenticatedDeviceId,
+                connection_epoch: connection.connectionEpoch,
                 timestamp: Date.now(),
                 payload: this.runtimePayload()
-            });
+            }, connection);
         }, HEARTBEAT_MS);
         this.heartbeat.unref?.();
     }
@@ -576,24 +911,31 @@ export class GatewayDeviceChannel {
         this.heartbeat = undefined;
     }
 
-    private send(message: any): void {
-        if (!this.socket || this.socket.readyState !== WebSocket.OPEN) throw new Error('Gateway socket is not open');
+    private send(message: any, connection = this.connectionContext): void {
+        if (!connection || !this.isCurrentConnection(connection) ||
+            connection.socket.readyState !== WebSocket.OPEN) {
+            throw new Error('Gateway socket is not open for the current connection.');
+        }
         const encoded = JSON.stringify(message);
         if (Buffer.byteLength(encoded, 'utf8') > MAX_OUTBOUND_MESSAGE_BYTES) {
             const error: any = new Error('Gateway device response exceeds the outbound message limit');
             error.code = 'DEVICE_OUTPUT_TOO_LARGE';
             throw error;
         }
-        if (this.protocolVersion === PROTOCOL_VERSION_V2) {
-            if (!this.secureSocket || this.secureSocket.destroyed) throw new Error('Gateway v2 inner TLS socket is not open');
-            this.secureSocket.write(encodeJsonFrame(message));
+        if (connection.protocolVersion === PROTOCOL_VERSION_V2) {
+            const secure = connection.secureSocket;
+            if (!secure || secure.destroyed) throw new Error('Gateway v2 inner TLS socket is not open');
+            secure.write(encodeJsonFrame(message));
             return;
         }
-        this.socket.send(encoded);
+        connection.socket.send(encoded);
     }
 
-    private async sendFlushed(message: any): Promise<void> {
-        if (!this.socket || this.socket.readyState !== WebSocket.OPEN) throw new Error('Gateway socket is not open');
+    private async sendFlushed(message: any, connection = this.connectionContext): Promise<void> {
+        if (!connection || !this.isCurrentConnection(connection) ||
+            connection.socket.readyState !== WebSocket.OPEN) {
+            throw new Error('Gateway socket is not open for the current connection.');
+        }
         const encoded = JSON.stringify(message);
         if (Buffer.byteLength(encoded, 'utf8') > MAX_OUTBOUND_MESSAGE_BYTES) {
             const error: any = new Error('Gateway device response exceeds the outbound message limit');
@@ -601,31 +943,38 @@ export class GatewayDeviceChannel {
             throw error;
         }
 
-        if (this.protocolVersion === PROTOCOL_VERSION_V2) {
-            if (!this.secureSocket || this.secureSocket.destroyed) throw new Error('Gateway v2 inner TLS socket is not open');
-            const secureSocket = this.secureSocket;
+        if (connection.protocolVersion === PROTOCOL_VERSION_V2) {
+            const secure = connection.secureSocket;
+            if (!secure || secure.destroyed) throw new Error('Gateway v2 inner TLS socket is not open');
             await new Promise<void>((resolve, reject) => {
-                secureSocket.write(encodeJsonFrame(message), error => error ? reject(error) : resolve());
+                secure.write(encodeJsonFrame(message), error => error ? reject(error) : resolve());
             });
             return;
         }
 
-        const socket = this.socket;
+        const socket = connection.socket;
         await new Promise<void>((resolve, reject) => {
             socket.send(encoded, error => error ? reject(error) : resolve());
         });
     }
 
-    private fail(error: Error): void {
-        const reject = this.readyReject;
-        this.readyResolve = undefined;
-        this.readyReject = undefined;
-        if (reject) {
-            reject(error);
-            return;
+    private fail(error: Error, connection = this.connectionContext): void {
+        if (!connection || !this.isCurrentConnection(connection)) return;
+        connection.lastFailure ??= error;
+        const startupPending = Boolean(connection.readyReject);
+        const reject = connection.readyReject;
+        connection.readyResolve = undefined;
+        connection.readyReject = undefined;
+        reject?.(error);
+
+        const shouldReconnect = !startupPending && !this.shuttingDown &&
+            (!this.startLoopActive || Boolean(connection.authenticatedDeviceId)) &&
+            isRetryableGatewayConnectionError(error);
+        const socket = connection.socket;
+        if (this.retireConnection(connection) && shouldReconnect) {
+            this.scheduleReconnect(this.connectionGeneration);
         }
-        const socket = this.socket;
-        if (socket && socket.readyState !== WebSocket.CLOSED) {
+        if (socket.readyState !== WebSocket.CLOSED) {
             try { socket.terminate(); } catch {}
         }
     }

@@ -102,6 +102,26 @@ async function testPairingUsesPkceQrWithoutOpeningBrowserAndReturnsOnlyEnrollmen
   }
 }
 
+async function testStaleGenerationStatusWriteCannotOverwriteNewerConnection() {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'dc-status-generation-'));
+  const store = new GatewayDeviceStatusStore(path.join(root, 'gateway-status.json'));
+  let staleChecks = 0;
+  const stale = store.update({
+    deviceName: 'stale-connection',
+    connection: { online: true, connectionEpoch: 1, lastConnectedAt: 1 }
+  }, () => ++staleChecks < 3);
+  const current = store.update({
+    deviceName: 'current-connection',
+    connection: { online: true, connectionEpoch: 2, lastConnectedAt: 2 }
+  });
+  await Promise.all([stale, current]);
+  const restored = await store.load();
+  assert.equal(staleChecks, 3, 'stale write must be invalidated after its temporary file is written');
+  assert.equal(restored.deviceName, 'current-connection');
+  assert.equal(restored.connection.connectionEpoch, 2);
+  await fs.rm(root, { recursive: true, force: true });
+}
+
 async function testStatusStorePersistsOnlyNonSecretAccountUsageAndSchemaMetadata() {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'dc-status-'));
   const statusPath = path.join(root, 'gateway-status.json');
@@ -175,5 +195,6 @@ async function testStatusStorePersistsOnlyNonSecretAccountUsageAndSchemaMetadata
 }
 
 await testPairingUsesPkceQrWithoutOpeningBrowserAndReturnsOnlyEnrollmentGrant();
+await testStaleGenerationStatusWriteCannotOverwriteNewerConnection();
 await testStatusStorePersistsOnlyNonSecretAccountUsageAndSchemaMetadata();
 console.log('Gateway pairing + status tests passed');

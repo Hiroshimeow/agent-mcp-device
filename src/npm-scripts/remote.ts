@@ -33,10 +33,13 @@ async function persistGatewayPayload(
     store: GatewayDeviceStatusStore,
     gatewayUrl: string,
     identity: GatewayDeviceIdentity,
-    payload: any
-): Promise<GatewayDeviceStatus> {
+    payload: any,
+    isCurrent: () => boolean = () => true
+): Promise<GatewayDeviceStatus | undefined> {
     const record = await identity.loadOrCreate();
+    if (!isCurrent()) return undefined;
     const current = await store.load();
+    if (!isCurrent()) return undefined;
     return await store.update({
         gatewayUrl,
         deviceId: record.deviceId,
@@ -51,7 +54,7 @@ async function persistGatewayPayload(
         usage: payload?.usage ?? current.usage,
         schema: payload?.schema ?? current.schema,
         usageFreshAt: Date.now()
-    });
+    }, isCurrent);
 }
 
 function controlAdapter(): GatewayToolAdapter {
@@ -210,7 +213,7 @@ async function ensureLinkedDeviceUnderOwner(forcePair = false): Promise<{ device
             appCaPem: config.appCaPem || undefined,
             adapter: controlAdapter(),
             agentVersion: process.env.npm_package_version,
-            onStatus: async payload => { await persistGatewayPayload(store, gatewayUrl, identity, payload); }
+            onStatus: async (payload, connection) => { await persistGatewayPayload(store, gatewayUrl, identity, payload, connection.isCurrent); }
         });
         await channel.start();
         const linked = await store.load();
@@ -246,7 +249,7 @@ async function logout(): Promise<void> {
         appCaPem: config.appCaPem || undefined,
         adapter: controlAdapter(),
         agentVersion: process.env.npm_package_version,
-        onStatus: async payload => { await persistGatewayPayload(store, gatewayUrl, identity, payload); }
+        onStatus: async (payload, connection) => { await persistGatewayPayload(store, gatewayUrl, identity, payload, connection.isCurrent); }
     });
     try {
         await channel.start();

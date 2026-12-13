@@ -135,3 +135,47 @@ test('R32 trusted principal/session binding prevents cross-context continuation'
  const second=await adapter.call('shell_execute',{cursor,__mcp_continuation_binding:'principal-a-session-1'});
  assert(second);
 });
+
+const shellOutputScript = path.join(cwd,'emit-file.cjs');
+await fs.writeFile(shellOutputScript,"const fs=require('node:fs');const b=fs.readFileSync(process.argv[2]);process.stdout.write(b);");
+const twoMiB = 2 * 1024 * 1024;
+const continuationCap = 16 * 1024 * 1024;
+await fs.writeFile(path.join(cwd,'two-megabytes.bin'),Buffer.alloc(twoMiB,0x58));
+await fs.writeFile(path.join(cwd,'over-cap.bin'),Buffer.alloc(continuationCap + 128 * 1024,0x59));
+
+test('D009-023 shell_execute streams and reconstructs exact output beyond 1 MiB',async()=>{
+ const expected=await fs.readFile(path.join(cwd,'two-megabytes.bin'));
+ const pages=await collect('shell_execute',{command:'node emit-file.cjs two-megabytes.bin',working_directory:cwd,timeout_ms:30000},{maxPages:256});
+ assert.equal(fieldText(pages,'stdout'),expected.toString('utf8'));
+ assert.equal(fieldText(pages,'stderr'),'');
+ assert.equal(pages[0].stdoutBytes,twoMiB);
+ assert.equal(pages[0].stdoutCapturedBytes,twoMiB);
+ assert.equal(pages[0].stdoutTruncated,false);
+ assert.equal(pages.at(-1)._meta.output.complete,true);
+ assert.equal(pages.at(-1)._meta.output.source_complete,true);
+});
+
+test('D009-023 shell_execute drains output beyond the continuation cap and reports source truncation',async()=>{
+ const response=await adapter.call('shell_execute',{command:'node emit-file.cjs over-cap.bin',working_directory:cwd,timeout_ms:30000});
+ const firstMeta=response._meta.output;
+ assert.equal(response.stdoutBytes,continuationCap + 128 * 1024);
+ assert.equal(response.stdoutCapturedBytes,continuationCap);
+ assert.equal(response.stdoutTruncated,true);
+ assert.equal(response.stderrTruncated,false);
+ assert.equal(firstMeta.source_complete,false);
+ assert.equal(firstMeta.partial,true);
+ assert.equal(typeof firstMeta.next_cursor,'string');
+});
+
+test('D009-023 shell_execute captures concurrent stdout and stderr independently',async()=>{
+ const script=path.join(cwd,'concurrent-streams.cjs');
+ await fs.writeFile(script,"process.stdout.write(Buffer.alloc(512*1024,0x53));process.stderr.write(Buffer.alloc(384*1024,0x45));");
+ const pages=await collect('shell_execute',{command:'node concurrent-streams.cjs',working_directory:cwd,timeout_ms:10000},{maxPages:128});
+ assert.equal(fieldText(pages,'stdout'),'S'.repeat(512*1024));
+ assert.equal(fieldText(pages,'stderr'),'E'.repeat(384*1024));
+ assert.equal(pages[0].stdoutBytes,512*1024);
+ assert.equal(pages[0].stderrBytes,384*1024);
+ assert.equal(pages[0].stdoutTruncated,false);
+ assert.equal(pages[0].stderrTruncated,false);
+ assert.equal(pages.at(-1)._meta.output.source_complete,true);
+});

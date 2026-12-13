@@ -126,6 +126,7 @@ function sanitizedStatus(value: Partial<GatewayDeviceStatus> | null | undefined)
 
 export class GatewayDeviceStatusStore {
     readonly statusPath: string;
+    private updateQueue: Promise<void> = Promise.resolve();
 
     constructor(statusPath = defaultStatusPath()) {
         this.statusPath = path.resolve(statusPath);
@@ -140,18 +141,31 @@ export class GatewayDeviceStatusStore {
         }
     }
 
-    async update(patch: Partial<GatewayDeviceStatus>): Promise<GatewayDeviceStatus> {
-        const current = await this.load();
-        const merged = sanitizedStatus({
-            ...current,
-            ...patch,
-            account: patch.account ? { ...current.account, ...patch.account } : current.account,
-            connection: patch.connection ? { ...current.connection, ...patch.connection } : current.connection,
-            usage: patch.usage === undefined ? current.usage : patch.usage,
-            schema: patch.schema === undefined ? current.schema : patch.schema
+    async update(
+        patch: Partial<GatewayDeviceStatus>,
+        isCurrent: () => boolean = () => true
+    ): Promise<GatewayDeviceStatus> {
+        let result: GatewayDeviceStatus | undefined;
+        const operation = this.updateQueue.then(async () => {
+            const current = await this.load();
+            if (!isCurrent()) {
+                result = current;
+                return;
+            }
+            const merged = sanitizedStatus({
+                ...current,
+                ...patch,
+                account: patch.account ? { ...current.account, ...patch.account } : current.account,
+                connection: patch.connection ? { ...current.connection, ...patch.connection } : current.connection,
+                usage: patch.usage === undefined ? current.usage : patch.usage,
+                schema: patch.schema === undefined ? current.schema : patch.schema
+            });
+            const persisted = await this.persist(merged, isCurrent);
+            result = persisted && isCurrent() ? merged : await this.load();
         });
-        await this.persist(merged);
-        return merged;
+        this.updateQueue = operation.catch(() => {});
+        await operation;
+        return result || await this.load();
     }
 
     async markOffline(): Promise<GatewayDeviceStatus> {
@@ -163,12 +177,18 @@ export class GatewayDeviceStatusStore {
         return await this.update({ account: { connected: false, label: null } });
     }
 
-    private async persist(status: GatewayDeviceStatus): Promise<void> {
+    private async persist(status: GatewayDeviceStatus, isCurrent: () => boolean): Promise<boolean> {
         await fs.mkdir(path.dirname(this.statusPath), { recursive: true });
-        const temporary = `${this.statusPath}.${process.pid}.${Date.now()}.tmp`;
+        if (!isCurrent()) return false;
+        const temporary = `${this.statusPath}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`;
         await fs.writeFile(temporary, JSON.stringify(status, null, 2), { mode: 0o600 });
+        if (!isCurrent()) {
+            await fs.rm(temporary, { force: true }).catch(() => {});
+            return false;
+        }
         await fs.rename(temporary, this.statusPath);
         try { await fs.chmod(this.statusPath, 0o600); } catch { /* Windows ACL inherits from user profile. */ }
+        return true;
     }
 }
 

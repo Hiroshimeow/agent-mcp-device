@@ -588,7 +588,7 @@ async function testChannelEnrollmentToolAndReconnect() {
       }
       if (message.type === 'tool_result' && message.request_id === 'req-1') {
         firstToolResult = message.payload;
-        ws.close(4001, 'reconnect-test');
+        ws.close(1012, 'reconnect-test');
       }
     });
   });
@@ -848,24 +848,40 @@ async function testAuthenticatedDashboardUpdateControl() {
 async function testOversizedToolResultReturnsBoundedError() {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'dc-gateway-oversize-'));
   const identity = new GatewayDeviceIdentity(path.join(root, 'identity.json'));
-  const adapter = { async call() { return { content: [{ type: 'text', text: 'x'.repeat(70 * 1024) }] }; } };
+  let adapterCalls = 0;
+  const adapter = {
+    async call() {
+      adapterCalls += 1;
+      return adapterCalls === 1
+        ? { content: [{ type: 'text', text: 'x'.repeat(70 * 1024) }] }
+        : { content: [{ type: 'text', text: 'same-connection-still-usable' }] };
+    }
+  };
   const wss = new WebSocketServer({ port: 0 });
   await new Promise(resolve => wss.once('listening', resolve));
   const address = wss.address();
   const port = typeof address === 'object' && address ? address.port : 0;
   let errorMessage = null;
+  let recoveryResult = null;
   wss.on('connection', ws => ws.on('message', raw => {
     const message = JSON.parse(raw.toString());
     if (message.type === 'enroll_hello') ws.send(JSON.stringify({ protocol_version: 1, type: 'auth_challenge', device_id: message.device_id, payload: { nonce: 'oversize' } }));
     else if (message.type === 'auth_response') {
       ws.send(JSON.stringify({ protocol_version: 1, type: 'auth_ok', device_id: message.device_id, connection_epoch: 1, payload: { accepted: true } }));
       setTimeout(() => ws.send(JSON.stringify({ protocol_version: 1, type: 'tool_call', request_id: 'oversize-1', device_id: message.device_id, connection_epoch: 1, payload: { tool: 'read_text_file', arguments: { path: '/work/remote.txt' } } })), 20);
-    } else if (message.type === 'tool_error') errorMessage = message.payload;
+    } else if (message.type === 'tool_error' && message.request_id === 'oversize-1') {
+      errorMessage = message.payload;
+      ws.send(JSON.stringify({ protocol_version: 1, type: 'tool_call', request_id: 'after-error-1', device_id: message.device_id, connection_epoch: 1, payload: { tool: 'read_text_file', arguments: { path: '/work/remote.txt' } } }));
+    } else if (message.type === 'tool_result' && message.request_id === 'after-error-1') {
+      recoveryResult = message.payload;
+    }
   }));
   const channel = new GatewayDeviceChannel({ gatewayUrl: `ws://127.0.0.1:${port}/device`, enrollmentToken: 'enroll-once', identity, adapter, agentVersion: 'test' });
   await channel.start();
-  await waitFor(() => Boolean(errorMessage));
+  await waitFor(() => Boolean(errorMessage) && Boolean(recoveryResult));
   assert.equal(errorMessage.code, 'DEVICE_OUTPUT_TOO_LARGE');
+  assert.match(recoveryResult.content[0].text, /same-connection-still-usable/);
+  assert.equal(adapterCalls, 2, 'the failed oversized result must not replay or poison the next call');
   await channel.stop();
   await new Promise(resolve => wss.close(resolve));
   await fs.rm(root, { recursive: true, force: true });
