@@ -1,4 +1,6 @@
 import { spawn, ChildProcess } from 'child_process';
+import { StringDecoder } from 'string_decoder';
+import { inflateRawSync } from 'zlib';
 import path from 'path';
 import fs from 'fs/promises';
 import { validatePath } from './tools/filesystem.js';
@@ -6,6 +8,26 @@ import { capture } from './utils/capture.js';
 import { getRipgrepPath } from './utils/ripgrep-resolver.js';
 import { isExcelFile } from './utils/files/index.js';
 import PizZip from 'pizzip';
+
+const MAX_SEARCH_RECORD_BYTES = 1024 * 1024;
+const MAX_SEARCH_RESULTS_BYTES = 8 * 1024 * 1024;
+const MAX_SEARCH_SESSIONS = 64;
+const MAX_OFFICE_DISCOVERY_ENTRIES = 10000;
+const MAX_OFFICE_DOCUMENTS = 1000;
+const MAX_OFFICE_DIRECTORY_DEPTH = 64;
+const MAX_DOCX_ARCHIVE_BYTES = 16 * 1024 * 1024;
+const MAX_DOCX_TEXT_BYTES = 8 * 1024 * 1024;
+const MAX_DOCX_ARCHIVE_ENTRIES = 4096;
+const MAX_CONCURRENT_OFFICE_SEARCHES = 2;
+let activeOfficeSearches = 0;
+
+class OfficeDocumentSearchError extends Error {
+  constructor(readonly filePath: string) { super('Office document could not be searched'); }
+}
+class OfficeDiscoveryLimitError extends Error {}
+class OfficeDecompressionLimitError extends Error {
+  constructor(readonly filePath: string) { super('Office decompression limit exceeded'); }
+}
 
 export interface SearchResult {
   file: string;
@@ -28,6 +50,12 @@ export interface SearchSession {
   totalMatches: number;
   totalContextLines: number;  // Track context lines separately
   wasIncomplete?: boolean;  // NEW: Track if search was incomplete due to permissions/access issues
+  processClosed?: boolean;
+  pendingOffice?: number;
+  officeAbort?: AbortController;
+  releaseRequested?: boolean;
+  stopRequested?: boolean;
+  retainedResultBytes?: number;
 }
 
 export interface SearchSessionOptions {
@@ -40,6 +68,8 @@ export interface SearchSessionOptions {
   includeHidden?: boolean;
   contextLines?: number;
   timeout?: number;
+  signal?: AbortSignal; // Internal startup cancellation; never serialized into tool arguments
+  boundedResults?: number; // Internal cap; fail closed instead of silently dropping results
   earlyTermination?: boolean;  // Stop search early when exact filename match is found
   literalSearch?: boolean;     // Force literal string matching (-F flag) instead of regex
 }
@@ -50,6 +80,8 @@ export interface SearchSessionOptions {
  */export class SearchManager {
   private sessions = new Map<string, SearchSession>();
   private sessionCounter = 0;
+  private startingSessions = 0;
+  private oneShotSearches = 0;
 
   /**
    * Start a new search session (like start_process)
@@ -60,14 +92,26 @@ export interface SearchSessionOptions {
     sessionId: string;
     isComplete: boolean;
     isError: boolean;
+    error?: string;
     results: SearchResult[];
     totalResults: number;
     runtime: number;
   }> {
+    if (this.sessions.size + this.startingSessions + this.oneShotSearches >= MAX_SEARCH_SESSIONS) {
+      throw new Error(`Search session limit of ${MAX_SEARCH_SESSIONS} reached`);
+    }
+    this.startingSessions++;
+    let reservationHeld = true;
+    try {
+    if (options.boundedResults === undefined) {
+      options = { ...options, boundedResults: 5000 };
+    }
     const sessionId = `search_${++this.sessionCounter}_${Date.now()}`;
     
     // Validate path first
     const validPath = await validatePath(options.rootPath);
+
+    if (options.signal?.aborted) throw new Error('Search startup cancelled');
 
     // Build ripgrep arguments
     const args = this.buildRipgrepArgs({ ...options, rootPath: validPath });
@@ -80,9 +124,13 @@ export interface SearchSessionOptions {
       throw new Error(`Failed to locate ripgrep binary: ${err instanceof Error ? err.message : String(err)}`);
     }
     
+    if (options.signal?.aborted) throw new Error('Search startup cancelled');
+
     // Start ripgrep process
     const rgProcess = spawn(rgPath, args, { windowsHide: true });  // Prevent visible console windows on Windows
-    
+    // A failed spawn can emit asynchronously even when no PID was assigned.
+    rgProcess.on('error', () => {});
+
     if (!rgProcess.pid) {
       throw new Error('Failed to start ripgrep process');
     }
@@ -99,10 +147,13 @@ export interface SearchSessionOptions {
       options,
       buffer: '',
       totalMatches: 0,
-      totalContextLines: 0
+      totalContextLines: 0,
+      officeAbort: new AbortController()
     };
 
     this.sessions.set(sessionId, session);
+    this.startingSessions--;
+    reservationHeld = false;
 
     // Set up process event handlers
     this.setupProcessHandlers(session);
@@ -112,31 +163,32 @@ export interface SearchSessionOptions {
 
     // Set up timeout if specified and auto-terminate
     // For exact filename searches, use a shorter default timeout
-    const timeoutMs = options.timeout ?? (this.isExactFilename(options.pattern) ? 1500 : undefined);
+    const timeoutMs = options.timeout;
     
     let killTimer: NodeJS.Timeout | null = null;
     if (timeoutMs) {
       killTimer = setTimeout(() => {
-        if (!session.isComplete && !session.process.killed) {
-          session.process.kill('SIGTERM');
+        if (!session.isComplete) {
+          session.isError = true;
+          session.error = 'Search timed out; results may be incomplete';
+          session.officeAbort?.abort();
+          this.stopSessionProcess(session);
         }
       }, timeoutMs);
     }
 
-    // Clear timer on process completion
-    session.process.once('close', () => {
-      if (killTimer) {
+    const finishLifecycle = () => {
+      if (session.processClosed && !(session.pendingOffice ?? 0)) {
+        session.isComplete = true;
+        if (session.releaseRequested) this.sessions.delete(session.id);
+        if (killTimer) {
         clearTimeout(killTimer);
         killTimer = null;
+        }
       }
-    });
-
-    session.process.once('error', () => {
-      if (killTimer) {
-        clearTimeout(killTimer);
-        killTimer = null;
-      }
-    });
+    };
+    session.process.once('close', finishLifecycle);
+    session.process.once('error', finishLifecycle);
 
     capture('search_session_started', {
       sessionId,
@@ -153,46 +205,76 @@ export interface SearchSessionOptions {
     const shouldSearchExcel = options.searchType === 'content' &&
       this.shouldIncludeExcelSearch(options.filePattern, validPath);
 
+    const appendOfficeResults = (results: SearchResult[]) => {
+      if (!this.sessions.has(session.id) || session.isError || session.officeAbort?.signal.aborted) return;
+      for (const result of results) {
+        if (session.results.length >= (options.boundedResults ?? 5000)) {
+          session.isError = true;
+          session.error = `Search exceeded the ${options.boundedResults ?? 5000} result limit; use a narrower search`;
+          this.stopSessionProcess(session);
+          break;
+        }
+        if (!this.reserveResultBytes(session, result)) break;
+        session.results.push(result);
+        session.totalMatches++;
+      }
+    };
+    const finishOffice = () => {
+      session.pendingOffice = Math.max(0, (session.pendingOffice ?? 1) - 1);
+      finishLifecycle();
+    };
+    const failOffice = (kind: string, err: unknown) => {
+      capture(`${kind.toLowerCase()}_search_error`, { error: err instanceof Error ? err.message : String(err) });
+      if (!this.sessions.has(session.id) || session.isError || session.officeAbort?.signal.aborted) return;
+      session.isError = true;
+      const document = err instanceof OfficeDocumentSearchError || err instanceof OfficeDecompressionLimitError ? ` for ${JSON.stringify(err.filePath)}` : '';
+      const reason = err instanceof OfficeDiscoveryLimitError || err instanceof OfficeDecompressionLimitError ? `: ${err.message}` : '';
+      session.error = `Office ${kind} search failed${document}${reason}; results may be incomplete`;
+      this.stopSessionProcess(session);
+    };
+    const officeLimit = Math.min(options.maxResults ?? 5001, (options.boundedResults ?? 5000) + 1);
+    const launchOffice = (kind: string, run: () => Promise<SearchResult[]>) => {
+      if (activeOfficeSearches >= MAX_CONCURRENT_OFFICE_SEARCHES) {
+        session.isError = true;
+        session.error = `Office search concurrency limit of ${MAX_CONCURRENT_OFFICE_SEARCHES} reached; retry later`;
+        session.officeAbort?.abort();
+        this.stopSessionProcess(session);
+        return;
+      }
+      activeOfficeSearches++;
+      session.pendingOffice = (session.pendingOffice ?? 0) + 1;
+      Promise.resolve().then(() => session.officeAbort?.signal.aborted ? [] : run())
+        .then(appendOfficeResults)
+        .catch(err => failOffice(kind, err))
+        .finally(() => { activeOfficeSearches--; finishOffice(); });
+    };
+
     if (shouldSearchExcel) {
-      this.searchExcelFiles(
+      launchOffice('Excel', () => this.searchExcelFiles(
         validPath,
         options.pattern,
         options.ignoreCase !== false,
-        options.maxResults,
+        officeLimit,
         options.filePattern,  // Pass filePattern to filter Excel files too
-        options.literalSearch  // Respect literalSearch flag for Office files
-      ).then(excelResults => {
-        // Add Excel results to session (merged after initial response)
-        for (const result of excelResults) {
-          session.results.push(result);
-          session.totalMatches++;
-        }
-      }).catch((err) => {
-        // Log Excel search errors but don't fail the whole search
-        capture('excel_search_error', { error: err instanceof Error ? err.message : String(err) });
-      });
+        options.literalSearch,  // Respect literalSearch flag for Office files
+        session.officeAbort?.signal
+      ));
     }
 
     // For content searches, also search DOCX files
     const shouldSearchDocx = options.searchType === 'content' &&
       this.shouldIncludeDocxSearch(options.filePattern, validPath);
 
-    if (shouldSearchDocx) {
-      this.searchDocxFiles(
+    if (shouldSearchDocx && !session.isError) {
+      launchOffice('DOCX', () => this.searchDocxFiles(
         validPath,
         options.pattern,
         options.ignoreCase !== false,
-        options.maxResults,
+        officeLimit,
         options.filePattern,
-        options.literalSearch  // Respect literalSearch flag for Office files
-      ).then(docxResults => {
-        for (const result of docxResults) {
-          session.results.push(result);
-          session.totalMatches++;
-        }
-      }).catch((err) => {
-        capture('docx_search_error', { error: err instanceof Error ? err.message : String(err) });
-      });
+        options.literalSearch,  // Respect literalSearch flag for Office files
+        session.officeAbort?.signal
+      ));
     }
 
     // Wait for first chunk of data or early completion instead of fixed delay
@@ -213,10 +295,14 @@ export interface SearchSessionOptions {
       sessionId,
       isComplete: session.isComplete,
       isError: session.isError,
+      error: session.error,
       results: [...session.results],
       totalResults: session.totalMatches,
       runtime: Date.now() - session.startTime
     };
+    } finally {
+      if (reservationHeld) this.startingSessions--;
+    }
   }
 
   async searchOnce(
@@ -224,30 +310,87 @@ export interface SearchSessionOptions {
     maxResults: number = 100,
     maxBytes: number = 256 * 1024
   ): Promise<{ results: SearchResult[]; runtime: number; truncated: boolean; timedOut: boolean }> {
+    if (!Number.isSafeInteger(maxResults) || maxResults < 1 || maxResults > 5000 ||
+        !Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > 1024 * 1024 ||
+        (options.contextLines !== undefined && (!Number.isSafeInteger(options.contextLines) || options.contextLines < 0 || options.contextLines > 50)) ||
+        (options.timeout !== undefined && (!Number.isSafeInteger(options.timeout) || options.timeout < 1 || options.timeout > 28000))) {
+      throw new Error('One-shot search resource limits are invalid');
+    }
+    if (this.sessions.size + this.startingSessions + this.oneShotSearches >= MAX_SEARCH_SESSIONS) {
+      throw new Error(`Search session limit of ${MAX_SEARCH_SESSIONS} reached`);
+    }
+    this.oneShotSearches++;
+    let deferOneShotRelease = false;
+    try {
     const startTime = Date.now();
-    const validPath = await validatePath(options.rootPath);
+    const timeoutMs = options.timeout ?? 5000;
+    const timedOutResult = () => ({ results: [] as SearchResult[], runtime: Date.now() - startTime, truncated: true, timedOut: true });
+    const beforeDeadline = async <T>(promise: Promise<T>): Promise<{ expired: boolean; value?: T }> => {
+      const remaining = timeoutMs - (Date.now() - startTime);
+      if (remaining <= 0) {
+        deferOneShotRelease = true;
+        void promise.then(() => { this.oneShotSearches--; }, () => { this.oneShotSearches--; });
+        return { expired: true };
+      }
+      let startupTimer: NodeJS.Timeout | undefined;
+      try {
+        const result = await Promise.race([
+          promise.then(value => ({ expired: false, value })),
+          new Promise<{ expired: boolean }>(resolve => { startupTimer = setTimeout(() => resolve({ expired: true }), remaining); })
+        ]);
+        if (result.expired) {
+          deferOneShotRelease = true;
+          void promise.then(() => { this.oneShotSearches--; }, () => { this.oneShotSearches--; });
+        }
+        return result;
+      } finally {
+        if (startupTimer) clearTimeout(startupTimer);
+      }
+    };
+    const pathResult = await beforeDeadline(validatePath(options.rootPath));
+    if (pathResult.expired) return timedOutResult();
+    const validPath = pathResult.value!;
     const args = this.buildRipgrepArgs({
       ...options,
       rootPath: validPath,
       maxResults: maxResults + 1,
     });
-    const rgPath = await getRipgrepPath();
+    const rgResult = await beforeDeadline(getRipgrepPath());
+    if (rgResult.expired) return timedOutResult();
+    const rgPath = rgResult.value!;
+    const remainingMs = timeoutMs - (Date.now() - startTime);
+    if (remainingMs <= 0) return timedOutResult();
 
-    return new Promise((resolve, reject) => {
+    return await new Promise((resolve, reject) => {
       const child = spawn(rgPath, args, { windowsHide: true });
       const results: SearchResult[] = [];
       const pendingContext: Array<{ result: SearchResult; bytes: number }> = [];
+      let pendingContextBytes = 0;
+      let pendingContextDropped = false;
       let buffered = '';
+      const decoder = new StringDecoder('utf8');
       let capturedBytes = 0;
       let matchCount = 0;
       let truncated = false;
       let timedOut = false;
       let settled = false;
       let timer: NodeJS.Timeout | undefined;
+      let killTimer: NodeJS.Timeout | undefined;
+      let stopping = false;
+
+      const stopChild = () => {
+        if (stopping) return;
+        stopping = true;
+        child.kill('SIGTERM');
+        // child.killed only means that a signal was sent, not that the process exited.
+        killTimer = setTimeout(() => {
+          if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+        }, 250);
+      };
 
       const stopForTruncation = () => {
         truncated = true;
-        if (!child.killed) child.kill('SIGTERM');
+        stopChild();
       };
 
       const flushPendingContext = (reservedBytes = 0): boolean => {
@@ -261,11 +404,13 @@ export interface SearchSessionOptions {
           capturedBytes += item.bytes;
         }
         pendingContext.length = 0;
+        pendingContextBytes = 0;
         return dropped;
       };
 
       const finish = () => {
         if (settled) return;
+        if (pendingContextDropped) truncated = true;
         if (pendingContext.length > 0 && matchCount > 0) {
           if (flushPendingContext()) truncated = true;
         }
@@ -286,7 +431,7 @@ export interface SearchSessionOptions {
       };
 
       const acceptLine = (line: string) => {
-        if (!line.trim() || truncated) return;
+        if ((options.searchType === 'files' ? !line : !line.trim()) || truncated) return;
         const result = this.parseLine(line, options.searchType);
         if (!result) return;
 
@@ -298,7 +443,12 @@ export interface SearchSessionOptions {
           options.searchType === 'content' && line.includes('"type":"context"');
 
         if (isContext) {
-          pendingContext.push({ result, bytes: resultBytes });
+          if (capturedBytes + pendingContextBytes + resultBytes <= maxBytes) {
+            pendingContext.push({ result, bytes: resultBytes });
+            pendingContextBytes += resultBytes;
+          } else {
+            pendingContextDropped = true;
+          }
           return;
         }
 
@@ -314,7 +464,8 @@ export interface SearchSessionOptions {
           return;
         }
 
-        const droppedContext = flushPendingContext(resultBytes);
+        const droppedContext = flushPendingContext(resultBytes) || pendingContextDropped;
+        pendingContextDropped = false;
         results.push(result);
         capturedBytes += resultBytes;
         matchCount++;
@@ -325,19 +476,35 @@ export interface SearchSessionOptions {
       };
 
       child.stdout?.on('data', (data: Buffer) => {
-        buffered += data.toString();
-        const lines = buffered.split(/\r?\n/);
+        if (truncated) return;
+        buffered += decoder.write(data);
+        const lines = buffered.split(options.searchType === 'files' ? '\0' : /\r?\n/);
         buffered = lines.pop() ?? '';
-        for (const line of lines) acceptLine(line);
+        for (const line of lines) {
+          if (Buffer.byteLength(line, 'utf8') > MAX_SEARCH_RECORD_BYTES) {
+            stopForTruncation();
+            buffered = '';
+            return;
+          }
+          acceptLine(line);
+        }
+        if (Buffer.byteLength(buffered, 'utf8') > MAX_SEARCH_RECORD_BYTES) {
+          buffered = '';
+          stopForTruncation();
+        }
       });
 
       let stderr = '';
       child.stderr?.on('data', (data: Buffer) => {
-        stderr += data.toString();
+        const remaining = Math.max(0, 4096 - Buffer.byteLength(stderr, 'utf8'));
+        if (remaining) stderr += data.subarray(0, remaining).toString('utf8');
       });
 
       child.once('error', fail);
       child.once('close', code => {
+        if (killTimer) clearTimeout(killTimer);
+        if (deferOneShotRelease) this.oneShotSearches--;
+        buffered += decoder.end();
         if (buffered) acceptLine(buffered);
         if (code && code !== 1 && !truncated && !timedOut) {
           fail(new Error(stderr.trim() || `ripgrep exited with code ${code}`));
@@ -346,13 +513,18 @@ export interface SearchSessionOptions {
         finish();
       });
 
-      const timeoutMs = options.timeout ?? 5000;
       timer = setTimeout(() => {
         timedOut = true;
         truncated = true;
-        if (!child.killed) child.kill('SIGTERM');
-      }, timeoutMs);
+        // Return at the deadline, but keep the slot until the child has closed.
+        deferOneShotRelease = true;
+        stopChild();
+        finish();
+      }, remainingMs);
     });
+    } finally {
+      if (!deferOneShotRelease) this.oneShotSearches--;
+    }
   }
 
   /**
@@ -432,14 +604,44 @@ export interface SearchSessionOptions {
       return false;
     }
 
-    if (!session.process.killed) {
-      session.process.kill('SIGTERM');
+    if (!session.isComplete) {
+      session.isError = true;
+      session.error = 'Search stopped; results may be incomplete';
+      session.officeAbort?.abort();
     }
+    this.stopSessionProcess(session);
 
     // Don't delete session immediately - let user read final results
     // It will be cleaned up by cleanup process
     
     return true;
+  }
+
+  /** Release a private session once its consumer is finished. */
+  releaseSearch(sessionId: string): void {
+    const session = this.sessions.get(sessionId);
+    if (!session) return;
+    session.results.length = 0;
+    session.retainedResultBytes = 0;
+    session.releaseRequested = true;
+    session.officeAbort?.abort();
+    if (session.isComplete) {
+      this.sessions.delete(sessionId);
+      return;
+    }
+    this.stopSessionProcess(session);
+  }
+
+  private stopSessionProcess(session: SearchSession): void {
+    const child = session.process;
+    if (session.stopRequested || session.processClosed || child.exitCode !== null || child.signalCode !== null) return;
+    session.stopRequested = true;
+    child.kill('SIGTERM');
+    const escalation = setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    }, 250);
+    escalation.unref();
+    child.once('close', () => clearTimeout(escalation));
   }
 
   /**
@@ -480,7 +682,8 @@ export interface SearchSessionOptions {
     ignoreCase: boolean,
     maxResults?: number,
     filePattern?: string,
-    _literalSearch?: boolean
+    _literalSearch?: boolean,
+    signal?: AbortSignal
   ): Promise<SearchResult[]> {
     const results: SearchResult[] = [];
 
@@ -489,7 +692,7 @@ export interface SearchSessionOptions {
     const searchTerm = ignoreCase ? pattern.toLowerCase() : pattern;
 
     // Find Excel files recursively
-    let excelFiles = await this.findExcelFiles(rootPath);
+    let excelFiles = await this.findExcelFiles(rootPath, signal);
 
     // Filter by filePattern if provided
     if (filePattern) {
@@ -518,11 +721,14 @@ export interface SearchSessionOptions {
     const ExcelJS = await import('exceljs');
 
     for (const filePath of excelFiles) {
+      if (signal?.aborted) break;
       if (maxResults && results.length >= maxResults) break;
 
       try {
+        const safeArchive = await this.loadBoundedXlsx(filePath, signal);
+        if (!safeArchive) break;
         const workbook = new ExcelJS.default.Workbook();
-        await workbook.xlsx.readFile(filePath);
+        await workbook.xlsx.load(safeArchive as any);
 
         // Search ALL sheets in the workbook (row-wise for speed and cross-column matching)
         for (const worksheet of workbook.worksheets) {
@@ -577,54 +783,68 @@ export interface SearchSessionOptions {
           });
         }
       } catch (error) {
-        // Skip files that can't be read (permission issues, corrupted, etc.)
-        continue;
+        if (error instanceof OfficeDecompressionLimitError) throw error;
+        throw new OfficeDocumentSearchError(filePath);
       }
     }
 
     return results;
   }
 
+  private async loadBoundedXlsx(filePath: string, signal?: AbortSignal): Promise<Buffer | null> {
+    const handle = await fs.open(filePath, 'r');
+    let archive: Buffer;
+    try {
+      const chunks: Buffer[] = [];
+      let total = 0;
+      for (;;) {
+        if (signal?.aborted) return null;
+        const chunk = Buffer.alloc(Math.min(64 * 1024, MAX_DOCX_ARCHIVE_BYTES + 1 - total));
+        const { bytesRead } = await handle.read(chunk, 0, chunk.length, null);
+        if (!bytesRead) break;
+        total += bytesRead;
+        if (total > MAX_DOCX_ARCHIVE_BYTES) throw new OfficeDecompressionLimitError(filePath);
+        chunks.push(chunk.subarray(0, bytesRead));
+      }
+      archive = Buffer.concat(chunks, total);
+    } finally { await handle.close(); }
+    const zip = new PizZip(archive);
+    const entries = Object.keys(zip.files);
+    if (entries.length > MAX_DOCX_ARCHIVE_ENTRIES) throw new OfficeDecompressionLimitError(filePath);
+    const bounded = new PizZip();
+    let expanded = 0;
+    for (const name of entries) {
+      if (signal?.aborted) return null;
+      const file = zip.files[name];
+      if (file.dir) continue;
+      const data = (file as any)._data;
+      if (!data || typeof data.getCompressedContent !== 'function') throw new Error('Unsupported XLSX archive entry');
+      const compressed = Buffer.from(data.getCompressedContent());
+      const remaining = MAX_DOCX_TEXT_BYTES - expanded;
+      let unpacked: Buffer;
+      if (data.compressionMethod === '\x00\x00') {
+        if (compressed.length > remaining) throw new OfficeDecompressionLimitError(filePath);
+        unpacked = compressed;
+      } else if (data.compressionMethod === '\x08\x00') {
+        try { unpacked = inflateRawSync(compressed, { maxOutputLength: Math.max(1, remaining) }); }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ERR_BUFFER_TOO_LARGE') throw new OfficeDecompressionLimitError(filePath);
+          throw error;
+        }
+      } else throw new Error('Unsupported XLSX compression');
+      expanded += unpacked.length;
+      if (expanded > MAX_DOCX_TEXT_BYTES) throw new OfficeDecompressionLimitError(filePath);
+      if (unpacked.length !== data.uncompressedSize) throw new Error('XLSX archive entry size mismatch');
+      bounded.file(name, unpacked, { createFolders: false });
+    }
+    return bounded.generate({ type: 'nodebuffer', compression: 'STORE' });
+  }
+
   /**
    * Find all Excel files in a directory recursively
    */
-  private async findExcelFiles(rootPath: string): Promise<string[]> {
-    const excelFiles: string[] = [];
-
-    async function walk(dir: string): Promise<void> {
-      try {
-        const entries = await fs.readdir(dir, { withFileTypes: true });
-
-        for (const entry of entries) {
-          const fullPath = path.join(dir, entry.name);
-
-          if (entry.isDirectory()) {
-            // Skip node_modules, .git, etc.
-            if (!entry.name.startsWith('.') && entry.name !== 'node_modules') {
-              await walk(fullPath);
-            }
-          } else if (entry.isFile() && isExcelFile(entry.name)) {
-            excelFiles.push(fullPath);
-          }
-        }
-      } catch {
-        // Skip directories we can't read
-      }
-    }
-
-    // Check if rootPath is a file or directory
-    try {
-      const stats = await fs.stat(rootPath);
-      if (stats.isFile() && isExcelFile(rootPath)) {
-        return [rootPath];
-      } else if (stats.isDirectory()) {
-        await walk(rootPath);
-      }
-    } catch {
-      // Path doesn't exist or can't be accessed
-    }
-
-    return excelFiles;
+  private async findExcelFiles(rootPath: string, signal?: AbortSignal): Promise<string[]> {
+    return this.findOfficeFiles(rootPath, isExcelFile, signal);
   }
 
   /**
@@ -662,7 +882,8 @@ export interface SearchSessionOptions {
     ignoreCase: boolean,
     maxResults?: number,
     filePattern?: string,
-    _literalSearch?: boolean
+    _literalSearch?: boolean,
+    signal?: AbortSignal
   ): Promise<SearchResult[]> {
     const results: SearchResult[] = [];
 
@@ -670,7 +891,7 @@ export interface SearchSessionOptions {
     // Regex patterns are treated as literal strings — this is intentional.
     const searchTerm = ignoreCase ? pattern.toLowerCase() : pattern;
 
-    let docxFiles = await this.findDocxFiles(rootPath);
+    let docxFiles = await this.findDocxFiles(rootPath, signal);
 
     if (filePattern) {
       const patterns = filePattern.split('|').map(p => p.trim()).filter(Boolean);
@@ -689,11 +910,29 @@ export interface SearchSessionOptions {
     }
 
     for (const filePath of docxFiles) {
+      if (signal?.aborted) break;
       if (maxResults && results.length >= maxResults) break;
 
       try {
-        const buf = await fs.readFile(filePath);
+        const handle = await fs.open(filePath, 'r');
+        let buf: Buffer;
+        try {
+          const chunks: Buffer[] = [];
+          let total = 0;
+          for (;;) {
+            if (signal?.aborted) return results;
+            const chunk = Buffer.alloc(Math.min(64 * 1024, MAX_DOCX_ARCHIVE_BYTES + 1 - total));
+            const { bytesRead } = await handle.read(chunk, 0, chunk.length, null);
+            if (!bytesRead) break;
+            total += bytesRead;
+            if (total > MAX_DOCX_ARCHIVE_BYTES) throw new OfficeDecompressionLimitError(filePath);
+            chunks.push(chunk.subarray(0, bytesRead));
+          }
+          buf = Buffer.concat(chunks, total);
+        } finally { await handle.close(); }
         const zip = new PizZip(buf);
+        if (Object.keys(zip.files).length > MAX_DOCX_ARCHIVE_ENTRIES) throw new OfficeDecompressionLimitError(filePath);
+        let decompressedBytes = 0;
 
         // Search all XML parts that can contain text
         const xmlParts = ['word/document.xml', 'word/header1.xml', 'word/header2.xml',
@@ -705,7 +944,25 @@ export interface SearchSessionOptions {
           const file = zip.file(xmlPath);
           if (!file) continue;
 
-          const xml = file.asText();
+          const data = (file as any)._data;
+          if (!data || typeof data.getCompressedContent !== 'function') throw new Error('Unsupported DOCX archive entry');
+          const compressed = Buffer.from(data.getCompressedContent());
+          const remaining = MAX_DOCX_TEXT_BYTES - decompressedBytes;
+          let unpacked: Buffer;
+          if (data.compressionMethod === '\x00\x00') {
+            if (compressed.length > remaining) throw new OfficeDecompressionLimitError(filePath);
+            unpacked = compressed;
+          } else if (data.compressionMethod === '\x08\x00') {
+            try { unpacked = inflateRawSync(compressed, { maxOutputLength: Math.max(1, remaining) }); }
+            catch (error) {
+              if ((error as NodeJS.ErrnoException).code === 'ERR_BUFFER_TOO_LARGE') throw new OfficeDecompressionLimitError(filePath);
+              throw error;
+            }
+          } else throw new Error('Unsupported DOCX compression');
+          decompressedBytes += unpacked.length;
+          if (decompressedBytes > MAX_DOCX_TEXT_BYTES) throw new OfficeDecompressionLimitError(filePath);
+          if (unpacked.length !== data.uncompressedSize) throw new Error('DOCX archive entry size mismatch');
+          const xml = unpacked.toString('utf8');
           // Extract all <w:t> text with position tracking
           const wtRe = /<w:t(?:\s[^>]*)?>([^<]*)<\/w:t>/g;
           let m;
@@ -732,8 +989,9 @@ export interface SearchSessionOptions {
             }
           }
         }
-      } catch {
-        continue;
+      } catch (error) {
+        if (error instanceof OfficeDecompressionLimitError) throw error;
+        throw new OfficeDocumentSearchError(filePath);
       }
     }
 
@@ -743,36 +1001,39 @@ export interface SearchSessionOptions {
   /**
    * Find all DOCX files in a directory recursively
    */
-  private async findDocxFiles(rootPath: string): Promise<string[]> {
-    const docxFiles: string[] = [];
-    const isDocx = (name: string) => name.toLowerCase().endsWith('.docx');
+  private async findDocxFiles(rootPath: string, signal?: AbortSignal): Promise<string[]> {
+    return this.findOfficeFiles(rootPath, name => name.toLowerCase().endsWith('.docx'), signal);
+  }
 
-    async function walk(dir: string): Promise<void> {
+  private async findOfficeFiles(rootPath: string, matches: (name: string) => boolean, signal?: AbortSignal): Promise<string[]> {
+    const files: string[] = [];
+    let entriesSeen = 0;
+    const walk = async (dir: string, depth: number): Promise<void> => {
+      if (signal?.aborted) return;
+      if (depth > MAX_OFFICE_DIRECTORY_DEPTH) throw new OfficeDiscoveryLimitError(`directory depth limit of ${MAX_OFFICE_DIRECTORY_DEPTH} exceeded`);
       try {
-        const entries = await fs.readdir(dir, { withFileTypes: true });
-        for (const entry of entries) {
+        const directory = await fs.opendir(dir);
+        for await (const entry of directory) {
+          if (signal?.aborted) break;
+          if (++entriesSeen > MAX_OFFICE_DISCOVERY_ENTRIES) throw new OfficeDiscoveryLimitError(`directory entry limit of ${MAX_OFFICE_DISCOVERY_ENTRIES} exceeded`);
           const fullPath = path.join(dir, entry.name);
-          if (entry.isDirectory()) {
-            if (!entry.name.startsWith('.') && entry.name !== 'node_modules') {
-              await walk(fullPath);
-            }
-          } else if (entry.isFile() && isDocx(entry.name)) {
-            docxFiles.push(fullPath);
+          if (entry.isDirectory() && !entry.name.startsWith('.') && entry.name !== 'node_modules') {
+            await walk(fullPath, depth + 1);
+          } else if (entry.isFile() && matches(entry.name)) {
+            if (files.length >= MAX_OFFICE_DOCUMENTS) throw new OfficeDiscoveryLimitError(`document limit of ${MAX_OFFICE_DOCUMENTS} exceeded`);
+            files.push(fullPath);
           }
         }
-      } catch { /* skip */ }
-    }
-
-    try {
-      const stats = await fs.stat(rootPath);
-      if (stats.isFile() && isDocx(rootPath)) {
-        return [rootPath];
-      } else if (stats.isDirectory()) {
-        await walk(rootPath);
+      } catch (error) {
+        if (error instanceof OfficeDiscoveryLimitError || error instanceof OfficeDocumentSearchError) throw error;
+        throw new OfficeDocumentSearchError(dir);
       }
-    } catch { /* skip */ }
-
-    return docxFiles;
+    };
+    let stats;
+    try { stats = await fs.stat(rootPath); } catch { throw new OfficeDocumentSearchError(rootPath); }
+    if (stats.isFile() && matches(rootPath)) return [rootPath];
+    if (stats.isDirectory()) await walk(rootPath, 0);
+    return files;
   }
 
   /**
@@ -883,7 +1144,7 @@ export interface SearchSessionOptions {
       }
     } else {
       // File search mode
-      args.push('--files');
+      args.push('--files', '--null');
     }
     
     // Case-insensitive: content searches use -i flag, file searches use --iglob
@@ -948,14 +1209,26 @@ export interface SearchSessionOptions {
 
   private setupProcessHandlers(session: SearchSession): void {
     const { process } = session;
+    const decoder = new StringDecoder('utf8');
 
     process.stdout?.on('data', (data: Buffer) => {
-      session.buffer += data.toString();
+      if (session.options.boundedResults && (session.isError || !this.sessions.has(session.id))) return;
+      session.buffer += decoder.write(data);
       this.processBufferedOutput(session);
+      if (!session.isError && Buffer.byteLength(session.buffer, 'utf8') > MAX_SEARCH_RECORD_BYTES) {
+        this.rejectOversizedRecord(session);
+      }
     });
 
     process.stderr?.on('data', (data: Buffer) => {
-      const errorText = data.toString();
+      let errorText = data.toString();
+      if (session.options.boundedResults) {
+        const remaining = Math.max(0, 4096 - Buffer.byteLength(session.error || '', 'utf8'));
+        errorText = Buffer.from(errorText).subarray(0, remaining).toString('utf8');
+        if (!errorText) return;
+        session.error = (session.error || '') + errorText;
+        return;
+      }
 
       // Store error text for potential user display, but don't capture individual errors
       // We'll capture incomplete search status in the completion event instead
@@ -991,11 +1264,14 @@ export interface SearchSessionOptions {
 
     process.on('close', (code: number) => {
       // Process any remaining buffer content
-      if (session.buffer.trim()) {
+      session.buffer += decoder.end();
+      if (!session.isError && session.buffer) {
         this.processBufferedOutput(session, true);
       }
+      session.buffer = '';
 
-      session.isComplete = true;
+      session.processClosed = true;
+      session.isComplete = !(session.pendingOffice ?? 0);
 
       // Track if search was incomplete due to access issues
       // Ripgrep exit code 2 means "some files couldn't be searched"
@@ -1016,8 +1292,12 @@ export interface SearchSessionOptions {
       }
 
       // If we have results, don't mark as error even if there were permission issues
-      if (session.totalMatches > 0) {
+      if (session.totalMatches > 0 && !session.options.boundedResults) {
         session.isError = false;
+      }
+      if (session.options.boundedResults && code !== 0 && code !== 1) {
+        session.isError = true;
+        session.error ||= 'Search did not complete successfully';
       }
 
       capture('search_session_completed', {
@@ -1033,7 +1313,8 @@ export interface SearchSessionOptions {
     });
 
     process.on('error', (error: Error) => {
-      session.isComplete = true;
+      session.processClosed = true;
+      session.isComplete = !(session.pendingOffice ?? 0);
       session.isError = true;
       session.error = `Process error: ${error.message}`;
 
@@ -1042,7 +1323,7 @@ export interface SearchSessionOptions {
   }
 
   private processBufferedOutput(session: SearchSession, isFinal: boolean = false): void {
-    const lines = session.buffer.split('\n');
+    const lines = session.buffer.split(session.options.searchType === 'files' ? '\0' : '\n');
     
     // Keep the last incomplete line in the buffer unless this is final processing
     if (!isFinal) {
@@ -1052,10 +1333,22 @@ export interface SearchSessionOptions {
     }
     
     for (const line of lines) {
-      if (!line.trim()) continue;
+      if (session.options.searchType === 'files' ? !line : !line.trim()) continue;
+      if (Buffer.byteLength(line, 'utf8') > MAX_SEARCH_RECORD_BYTES) {
+        this.rejectOversizedRecord(session);
+        return;
+      }
       
       const result = this.parseLine(line, session.options.searchType);
       if (result) {
+        if (session.options.boundedResults !== undefined &&
+            session.results.length >= session.options.boundedResults) {
+          session.isError = true;
+          session.error = `Search exceeded the ${session.options.boundedResults} result limit; use a narrower search`;
+          this.stopSessionProcess(session);
+          return;
+        }
+        if (!this.reserveResultBytes(session, result)) return;
         session.results.push(result);
         // Separate counting of matches vs context lines
         if (result.type === 'content' && line.includes('"type":"context"')) {
@@ -1077,15 +1370,33 @@ export interface SearchSessionOptions {
           if (ends) {
             // Found exact match, terminate search early
             setTimeout(() => {
-              if (!session.process.killed) {
-                session.process.kill('SIGTERM');
-              }
+              this.stopSessionProcess(session);
             }, 100); // Small delay to allow any remaining results
             break;
           }
         }
       }
     }
+  }
+
+  private rejectOversizedRecord(session: SearchSession): void {
+    session.buffer = '';
+    session.isError = true;
+    session.error = `Search record exceeded the ${MAX_SEARCH_RECORD_BYTES} byte limit; use a narrower search`;
+    this.stopSessionProcess(session);
+  }
+
+  private reserveResultBytes(session: SearchSession, result: SearchResult): boolean {
+    const bytes = Buffer.byteLength(JSON.stringify(result), 'utf8');
+    const next = (session.retainedResultBytes ?? 0) + bytes;
+    if (next > MAX_SEARCH_RESULTS_BYTES) {
+      session.isError = true;
+      session.error = `Search result byte limit of ${MAX_SEARCH_RESULTS_BYTES} exceeded; use a narrower search`;
+      this.stopSessionProcess(session);
+      return false;
+    }
+    session.retainedResultBytes = next;
+    return true;
   }
 
   private parseLine(line: string, searchType: 'files' | 'content'): SearchResult | null {
@@ -1121,14 +1432,14 @@ export interface SearchSessionOptions {
         }
         
         return null;
-      } catch (error) {
+      } catch {
         // Skip invalid JSON lines
         return null;
       }
     } else {
       // File search - each line is a file path
       return {
-        file: line.trim(),
+        file: line,
         type: 'file'
       };
     }
@@ -1149,6 +1460,7 @@ function startCleanupIfNeeded(): void {
     cleanupInterval = setInterval(() => {
       searchManager.cleanupSessions();
     }, 5 * 60 * 1000);
+    cleanupInterval.unref();
     
     // Also check immediately after a short delay (let search process finish)
     setTimeout(() => {

@@ -663,6 +663,14 @@ async function routeObservedToolCall(request, context) {
     return projectStructuredResultForClient(toolName, result, { protocolRevision: context.protocolRevision });
   } catch (error) {
     console.log(`[tool-call:error] ${toolName} durationMs=${Date.now() - startedAt}`);
+    if (error?.dispatchState === 'ambiguous') {
+      const detail = { code: 'UNKNOWN_EFFECT', dispatchState: 'ambiguous', retrySafe: false, message: 'The Device may have executed this request; its result is unknown. Do not retry without reconciling its effects.' };
+      return { isError: true, content: [{ type: 'text', text: JSON.stringify(detail) }], structuredContent: detail };
+    }
+    if (error?.dispatchState === 'not_dispatched') {
+      const detail = { code: String(error.code || 'NOT_DISPATCHED').slice(0, 64), dispatchState: 'not_dispatched', retrySafe: true, message: 'The request was not sent to the Device.' };
+      return { isError: true, content: [{ type: 'text', text: JSON.stringify(detail) }], structuredContent: detail };
+    }
     throw error;
   }
 }

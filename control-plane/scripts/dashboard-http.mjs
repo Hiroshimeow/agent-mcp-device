@@ -169,7 +169,10 @@ function renderSessionCallRows(calls) {
   return calls.map(call => {
     const device = call.deviceName ? `${escapeHtml(call.deviceName)} <small>${escapeHtml(shortId(call.deviceId))}</small>` : call.deviceId ? '<span class="muted">Unavailable or unpaired device</span>' : '<span class="muted">No device target</span>';
     const outcome = call.outcome === 'pending' ? 'pending' : escapeHtml(call.outcome);
-    return `<tr><td>UNKNOWN</td><td><code>${escapeHtml(call.tool)}</code></td><td>${device}</td><td>${escapeHtml(formatTime(call.startedAt))}</td><td data-elapsed-start="${Number(call.startedAt)}">${escapeHtml(formatElapsed(call.startedAt))}</td><td>${outcome}<small>MCP ${escapeHtml(shortId(call.mcpSessionId))} · request ${escapeHtml(call.requestId ?? 'unknown')}</small></td></tr>`;
+    const elapsed = call.outcome === 'pending'
+      ? `<td data-elapsed-start="${Number(call.startedAt)}">${escapeHtml(formatElapsed(call.startedAt))}</td>`
+      : `<td>${call.finishedAt == null ? '—' : escapeHtml(formatElapsed(call.startedAt, call.finishedAt))}</td>`;
+    return `<tr><td>UNKNOWN</td><td><code>${escapeHtml(call.tool)}</code></td><td>${device}</td><td>${escapeHtml(formatTime(call.startedAt))}</td>${elapsed}<td>${outcome}<small>MCP ${escapeHtml(shortId(call.mcpSessionId))} · request ${escapeHtml(call.requestId ?? 'unknown')}</small></td></tr>`;
   }).join('');
 }
 
@@ -179,7 +182,8 @@ function renderSessionRows(items, csrf, accountId) {
     const rename = `<form method="post" action="/dashboard/sessions/${encodeURIComponent(item.activitySessionId)}/rename">${csrfField(csrf)}<input name="client_name" maxlength="128" value="${escapeHtml(item.clientName)}" aria-label="OAuth client name"><button type="submit">Rename</button></form>`;
     const devices = item.devices?.length ? `<div class="session-devices">${item.devices.map(device => `<span class="session-device"><strong>${escapeHtml(device.deviceName)}</strong><small>${escapeHtml(shortId(device.deviceId))}</small></span>`).join('')}</div>` : '<div class="session-devices"><span class="muted">No device activity yet</span></div>';
     const calls = item.activity.calls || [];
-    const activity = `<div class="session-activity"><div><strong>Agent:</strong> UNKNOWN <small>identity not supplied by trusted gateway provenance</small></div><div><strong>Account:</strong> <code>${escapeHtml(accountId)}</code></div><div><strong>Active calls:</strong> ${formatNumber(item.activity.activeCount)} <small>Recent detail: ${calls.length} / ${item.activity.detailLimit}</small></div><table class="session-call-table"><thead><tr><th>Agent</th><th>Tool</th><th>Device</th><th>Invoked</th><th>Elapsed</th><th>Outcome / request</th></tr></thead><tbody>${renderSessionCallRows(calls)}</tbody></table></div>`;
+    const activeLink = item.activity.activeCount ? ` <a href="/dashboard/sessions/${encodeURIComponent(item.activitySessionId)}/calls">View running calls</a>` : '';
+    const activity = `<div class="session-activity"><div><strong>Agent:</strong> UNKNOWN <small>identity not supplied by trusted gateway provenance</small></div><div><strong>Account:</strong> <code>${escapeHtml(accountId)}</code></div><div><strong>Active calls:</strong> ${formatNumber(item.activity.activeCount)} <small>Recent detail: ${calls.length} / ${item.activity.detailLimit}</small>${activeLink}</div><table class="session-call-table"><thead><tr><th>Agent</th><th>Tool</th><th>Device</th><th>Invoked</th><th>Elapsed</th><th>Outcome / request</th></tr></thead><tbody>${renderSessionCallRows(calls)}</tbody></table></div>`;
     const state = item.activity.activeCount ? `<span class="health">${formatNumber(item.activity.activeCount)} running</span>` : '<span class="muted">idle</span>';
     return `<tr><td class="session-client"><strong>${escapeHtml(item.clientName)}</strong><small>OAuth application · ${escapeHtml(item.clientRaw)}</small>${rename}<small>OAuth session</small><code>${escapeHtml(item.activitySessionId)}</code><small>Started ${escapeHtml(formatTime(item.startedAt))} · Last seen ${escapeHtml(formatTime(item.lastSeenAt))}</small>${devices}</td><td>UNKNOWN</td><td>${state}${activity}</td><td>${escapeHtml(formatTime(item.activity.lastToolAt))}</td><td>${formatNumber(item.activity.calls.length)} recent</td><td><form method="post" action="/dashboard/sessions/${encodeURIComponent(item.activitySessionId)}/end">${csrfField(csrf)}<button type="submit">Disconnect client session</button></form></td></tr>`;
   }).join('');
@@ -528,6 +532,25 @@ export function installDashboardRoutes(app, { accountFromRequest, usageStore, de
       : [];
     res.set('Cache-Control', 'no-store');
     res.status(200).json({ now: Date.now(), devices });
+  });
+
+  app.get('/dashboard/sessions/:activitySessionId/calls', (req, res) => {
+    const account = requireAccount(req, res);
+    if (!account) return;
+    let page;
+    try {
+      page = usageStore.getPendingSessionCallsPage(account.accountId, req.params.activitySessionId, req.query?.before);
+    } catch {
+      res.status(400).type('text').send('Invalid call cursor.');
+      return;
+    }
+    if (!page) return unavailable(res);
+    const devices = new Map(deviceBroker.listDevices({ accountId: account.accountId }).filter(device => !device.revoked).map(device => [device.deviceId, device]));
+    const calls = page.calls.map(call => ({ ...call, deviceName: call.deviceId ? devices.get(call.deviceId)?.deviceName || null : null }));
+    const base = `/dashboard/sessions/${encodeURIComponent(req.params.activitySessionId)}/calls`;
+    const next = page.nextBefore ? `<a href="${base}?before=${page.nextBefore}">Next calls</a>` : '';
+    res.set('Cache-Control', 'no-store');
+    res.status(200).type('html').send(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Running calls · MCP Device</title><style>body{font:14px system-ui;margin:2rem;background:#080a0d;color:#e6edf3}a{color:#58a6ff}table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:.6rem;border-bottom:1px solid #252b34}small{display:block;color:#8b949e}main{overflow-x:auto}</style></head><body><main><p><a href="/dashboard">← Dashboard</a></p><h1>Running calls</h1><p>Session <code>${escapeHtml(req.params.activitySessionId)}</code> · Agent identity: UNKNOWN</p><p>Calls can finish while you browse. Refresh to see newly started calls.</p><table><thead><tr><th>Agent</th><th>Tool</th><th>Device</th><th>Invoked</th><th>Elapsed</th><th>Outcome / request</th></tr></thead><tbody>${renderSessionCallRows(calls)}</tbody></table><p>${next}</p></main></body></html>`);
   });
 
   app.get('/dashboard/devices/:deviceId', async (req, res) => {

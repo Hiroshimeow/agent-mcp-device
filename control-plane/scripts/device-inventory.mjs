@@ -77,6 +77,7 @@ export function listDevicesToolDefinition() {
       properties: {
         cursor: { type: 'string', description: 'Opaque cursor returned by the previous page.' },
         limit: { type: 'integer', minimum: 1, maximum: MAX_LIMIT, default: DEFAULT_LIMIT },
+        detail: { type: 'string', enum: ['full', 'summary'], default: 'full', description: 'Use summary for device ID, name, platform and online status only; full retains capability and status metadata.' },
         path_hint: { type: 'string', description: 'Optional absolute Windows/POSIX path hint. Returns selected_device_id only when exactly one owned online device is compatible.' }
       },
       additionalProperties: false
@@ -106,6 +107,8 @@ function toWireDevice(device = {}) {
 }
 
 export function paginateDeviceInventory(devices, options = {}) {
+  const detail = options.detail ?? 'full';
+  if (detail !== 'full' && detail !== 'summary') throw new Error('detail must be full or summary');
   const sorted = [...(Array.isArray(devices) ? devices : [])]
     .filter(device => !device?.revoked)
     .sort((left, right) => String(left?.deviceId || '').localeCompare(String(right?.deviceId || '')));
@@ -115,7 +118,9 @@ export function paginateDeviceInventory(devices, options = {}) {
   const offset = decodeCursor(options.cursor, signature);
   if (offset > sorted.length) throw new Error('Invalid or stale cursor: device offset is outside the current inventory.');
   const limit = boundedLimit(options.limit);
-  const page = sorted.slice(offset, offset + limit).map(toWireDevice);
+  const page = sorted.slice(offset, offset + limit).map(toWireDevice).map(device => detail === 'summary'
+    ? { device_id: device.device_id, device_name: device.device_name, platform: device.platform, online: device.online }
+    : device);
   const nextOffset = offset + page.length;
   const truncated = nextOffset < sorted.length;
   return {

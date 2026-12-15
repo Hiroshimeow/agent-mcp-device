@@ -18,7 +18,28 @@ test('list_devices schema is cardinality-independent and explicitly bounded', ()
   assert.equal(tool.inputSchema.properties.limit.default, 50);
   assert.equal(tool.inputSchema.properties.cursor.type, 'string');
   assert.equal(tool.inputSchema.properties.path_hint.type, 'string');
+  assert.deepEqual(tool.inputSchema.properties.detail.enum, ['full', 'summary']);
+  assert.equal(tool.inputSchema.properties.detail.default, 'full');
   assert.doesNotMatch(JSON.stringify(tool), /device-0000/);
+});
+
+test('summary inventory is opt-in and preserves selection, ownership inputs and cursor pagination', () => {
+  const inventory = [
+    { deviceId: 'a', deviceName: 'Máy A', online: true, pathStyle: 'posix', platform: 'linux', capabilities: ['read'], schema: { secret: 'fixture' } },
+    { deviceId: 'b', deviceName: 'B', online: false, pathStyle: 'windows', platform: 'win32', capabilities: ['write'] },
+    { deviceId: 'revoked', online: true, revoked: true, pathStyle: 'posix' }
+  ];
+  const defaultPage = paginateDeviceInventory(inventory, { limit: 1 });
+  assert.deepEqual(defaultPage.devices[0].capabilities, ['read']);
+  const first = paginateDeviceInventory(inventory, { limit: 1, detail: 'summary', path_hint: '/work' });
+  assert.deepEqual(first.devices, [{ device_id: 'a', device_name: 'Máy A', platform: 'linux', online: true }]);
+  assert.equal(first.selected_device_id, 'a');
+  assert.equal(first.total, 2);
+  assert.equal(first.truncated, true);
+  const second = paginateDeviceInventory(inventory, { limit: 1, detail: 'summary', cursor: first.nextCursor });
+  assert.deepEqual(second.devices, [{ device_id: 'b', device_name: 'B', platform: 'win32', online: false }]);
+  assert.equal(second.nextCursor, null);
+  assert.throws(() => paginateDeviceInventory(inventory, { detail: 'unexpected' }), /detail/i);
 });
 
 test('path_hint selects exactly one compatible online device and fails on ambiguity', () => {

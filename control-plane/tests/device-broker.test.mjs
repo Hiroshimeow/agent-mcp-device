@@ -98,6 +98,58 @@ test('device broker authenticates enrollment token, registers hello, and routes 
   assert.deepEqual(result, { ok: true, pong: true });
 });
 
+test('heartbeat acknowledgement echoes its ID only for the current epoch', async t => {
+  const server = http.createServer((_req, res) => res.end('ok'));
+  const broker = createDeviceBroker({ enrollmentToken: 'dev-secret', requestTimeoutMs: 1000 });
+  broker.attach(server);
+  const port = await listen(server);
+  t.after(async () => { await broker.shutdown(); await closeServer(server); });
+  const ws = await connectDevice(port, 'dev-secret');
+  t.after(() => ws.close());
+  const messages = [];
+  ws.on('message', raw => messages.push(JSON.parse(raw.toString())));
+  await waitUntil(() => broker.listDevices().length === 1);
+  const send = (heartbeat_id, connection_epoch) => ws.send(JSON.stringify({ protocol_version: 1, type: 'heartbeat', device_id: 'device-test', connection_epoch, timestamp: Date.now(), payload: { heartbeat_id } }));
+  send('valid-heartbeat-1', 1);
+  await waitUntil(() => messages.some(message => message.type === 'heartbeat_ack'));
+  const ack = messages.find(message => message.type === 'heartbeat_ack');
+  assert.equal(ack.payload.heartbeat_id, 'valid-heartbeat-1');
+  assert.equal(ack.connection_epoch, 1);
+  send('stale-heartbeat', 2);
+  send('invalid id with spaces', 1);
+  send(undefined, 1);
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(messages.some(message => message.payload?.heartbeat_id === 'stale-heartbeat'), false);
+  assert.equal(messages.filter(message => message.type === 'heartbeat_ack').length, 1);
+});
+
+test('disconnect after a mutating call reports an ambiguous effect and never replays', async t => {
+  const server = http.createServer((_req, res) => res.end('ok'));
+  const broker = createDeviceBroker({ enrollmentToken: 'dev-secret', requestTimeoutMs: 2000 });
+  broker.attach(server);
+  const port = await listen(server);
+  t.after(async () => { await broker.shutdown(); await closeServer(server); });
+  const first = await connectDevice(port, 'dev-secret', { payload: { capabilities: ['write_file'] } });
+  let effects = 0;
+  first.on('message', raw => {
+    const message = JSON.parse(raw.toString());
+    if (message.type === 'tool_call') { effects++; first.terminate(); }
+  });
+  await waitUntil(() => broker.listDevices()[0]?.online === true);
+  await assert.rejects(broker.callDevice({ deviceId: 'device-test', tool: 'write_file', arguments: { content: 'fixture' } }), error => {
+    assert.equal(error.code, 'DEVICE_OFFLINE');
+    assert.equal(error.dispatchState, 'ambiguous');
+    assert.equal(error.retrySafe, false);
+    return true;
+  });
+  const replacement = await connectDevice(port, 'dev-secret', { payload: { capabilities: ['write_file'] } });
+  t.after(() => replacement.close());
+  replacement.on('message', raw => { if (JSON.parse(raw.toString()).type === 'tool_call') effects++; });
+  await waitUntil(() => broker.listDevices()[0]?.connectionEpoch === 2);
+  await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(effects, 1);
+});
+
 test('v2 tool routing stays inside inner TLS and keeps outer WebSocket opaque', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'device-broker-v2-'));
   const dbPath = path.join(dir, 'devices.sqlite');
@@ -164,6 +216,13 @@ test('v2 tool routing stays inside inner TLS and keeps outer WebSocket opaque', 
   send({ protocol_version: 2, type: 'auth_response', device_id: 'device-v2-route', timestamp: Date.now(), payload: { signature } });
   const ok = await next();
   assert.equal(ok.type, 'auth_ok');
+  assert.equal(ok.payload.heartbeat_ack_supported, true);
+  send({ protocol_version: 2, type: 'heartbeat', device_id: 'device-v2-route', connection_epoch: ok.connection_epoch, timestamp: Date.now(), payload: { heartbeat_id: 'secure-heartbeat-fixture' } });
+  const heartbeatAck = await next();
+  assert.equal(heartbeatAck.type, 'heartbeat_ack');
+  assert.equal(heartbeatAck.payload.heartbeat_id, 'secure-heartbeat-fixture');
+  assert.equal(heartbeatAck.connection_epoch, ok.connection_epoch);
+  assert.equal((await next()).type, 'status_snapshot');
 
   const resultPromise = broker.callDevice({
     deviceId: 'device-v2-route',

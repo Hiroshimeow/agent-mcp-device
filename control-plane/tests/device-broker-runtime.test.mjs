@@ -98,6 +98,24 @@ test('AbortSignal cancellation clears pending broker state and ignores a late de
   assert.equal(broker.getActivitySnapshot().find(item => item.deviceId === 'runtime-abort')?.lastOutcome, 'cancelled');
 });
 
+test('cancellation before dispatch is safe to retry and sends no wire request', async t => {
+  const { broker, port } = await createHarness(t);
+  const { ws } = await openDevice(port, { deviceId: 'runtime-pre-abort' });
+  t.after(() => ws.close());
+  let dispatched = 0;
+  ws.on('message', raw => { if (JSON.parse(raw.toString()).type === 'tool_call') dispatched++; });
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(broker.callDevice({ deviceId: 'runtime-pre-abort', tool: 'ping', signal: controller.signal }), error => {
+    assert.equal(error.code, 'REQUEST_CANCELLED');
+    assert.equal(error.dispatchState, 'not_dispatched');
+    assert.equal(error.retrySafe, true);
+    return true;
+  });
+  await new Promise(resolve => setTimeout(resolve, 30));
+  assert.equal(dispatched, 0);
+});
+
 test('runtime readiness is independent from transport and legacy absence stays callable', async t => {
   const { broker, port } = await createHarness(t);
 

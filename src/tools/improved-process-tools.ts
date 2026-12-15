@@ -235,7 +235,7 @@ export async function startProcess(args: unknown): Promise<ServerResult> {
       type: "text",
       text: `Process started with PID ${result.pid} (shell: ${shellUsed})\nInitial output:\n${result.output}${statusMessage}${timingMessage}`
     }],
-    _meta: { process: terminalManager.processIdentity(result.pid) },
+    _meta: { process: terminalManager.processIdentity(result.pid), shellResolved: result.shellResolved },
   };
 }
 

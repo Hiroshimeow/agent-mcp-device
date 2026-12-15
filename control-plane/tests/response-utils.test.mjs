@@ -33,15 +33,19 @@ test('structured result projection removes only exact duplicate JSON text for su
   assert.equal(textOriented.content.length, 1);
 });
 
-test('list_devices projection emits a concise non-duplicate text summary', () => {
-  const structuredContent = { ok: true, devices: [{ device_id: 'a' }], truncated: true, nextCursor: 'x', total: 8 };
+test('list_devices text preserves usable identities and pagination while structured data stays complete', () => {
+  const structuredContent = { ok: true, devices: [{ device_id: 'a', device_name: 'Máy A', platform: 'linux', online: true, capabilities: ['read'] }], selected_device_id: 'a', truncated: true, nextCursor: 'cursor-x', total: 8 };
   const result = {
     content: [{ type: 'text', text: JSON.stringify(structuredContent, null, 2) }],
     structuredContent
   };
-  const projected = projectStructuredResultForClient('list_devices', result, { protocolRevision: '2025-03-26' });
-  assert.deepEqual(projected.structuredContent, structuredContent);
-  assert.equal(projected.content[0].text, 'Listed 1 of 8 devices; more available.');
+  for (const protocolRevision of ['2025-03-26', '2026-07-28']) {
+    const projected = projectStructuredResultForClient('list_devices', result, { protocolRevision });
+    const text = JSON.parse(projected.content[0].text);
+    assert.deepEqual(text, { devices: [{ device_id: 'a', device_name: 'Máy A', platform: 'linux', online: true }], selected_device_id: 'a', truncated: true, nextCursor: 'cursor-x', total: 8 });
+    assert.deepEqual(projected.structuredContent, structuredContent);
+  }
+  assert.deepEqual(projectStructuredResultForClient('list_devices', result, { protocolRevision: '2024-11-05' }), result);
 });
 
 test('redactSecret never returns full long secret', () => {

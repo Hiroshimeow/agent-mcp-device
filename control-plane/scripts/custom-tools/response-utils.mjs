@@ -70,9 +70,19 @@ function conciseStructuredSummary(toolName, structuredContent) {
   const summary = typeof structuredContent?.summary === 'string' ? structuredContent.summary.trim() : '';
   if (summary) return summary;
   if (toolName === 'list_devices') {
-    const listed = Array.isArray(structuredContent?.devices) ? structuredContent.devices.length : 0;
-    const total = Number.isInteger(structuredContent?.total) ? structuredContent.total : listed;
-    return `Listed ${listed} of ${total} devices${structuredContent?.truncated ? '; more available' : ''}.`;
+    const devices = (Array.isArray(structuredContent?.devices) ? structuredContent.devices : []).map(device => ({
+      device_id: device.device_id,
+      device_name: device.device_name,
+      platform: device.platform,
+      online: device.online
+    }));
+    return JSON.stringify({
+      devices,
+      ...(structuredContent.selected_device_id ? { selected_device_id: structuredContent.selected_device_id } : {}),
+      truncated: Boolean(structuredContent.truncated),
+      nextCursor: structuredContent.nextCursor ?? null,
+      total: Number.isInteger(structuredContent.total) ? structuredContent.total : devices.length
+    });
   }
   return '';
 }

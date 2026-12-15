@@ -11,7 +11,6 @@ import { getFileHandler, TextFileHandler } from '../utils/files/index.js';
 import type { ReadOptions, FileResult, PdfPageItem } from '../utils/files/base.js';
 import { isPdfFile } from "./mime-types.js";
 import { parsePdfToMarkdown, editPdf, PdfOperations, PdfMetadata, parseMarkdownToPdf } from './pdf/index.js';
-import { isBinaryFile } from 'isbinaryfile';
 
 // CONSTANTS SECTION - Consolidate all timeouts and thresholds
 const FILE_OPERATION_TIMEOUTS = {
@@ -27,10 +26,6 @@ const FILE_OPERATION_TIMEOUTS = {
 // minutes". Paired with runWithAbortableTimeout so the read is actually
 // cancelled (fd/thread released), not just abandoned.
 export const READ_OPERATION_TIMEOUT_MS = 3 * 60 * 1000; // 3 minutes
-
-const FILE_SIZE_LIMITS = {
-    LINE_COUNT_LIMIT: 10 * 1024 * 1024,      // 10MB for line counting
-} as const;
 
 // UTILITY FUNCTIONS - Eliminate duplication
 
@@ -125,14 +120,14 @@ async function getAllowedDirs(): Promise<string[]> {
         return allowedDirectories;
     } catch (error) {
         console.error('Failed to initialize allowed directories:', error);
-        // Keep the default permissive path
+        throw error;
     }
-    return [];
 }
 
 // Normalize all paths consistently
 function normalizePath(p: string): string {
-    return path.normalize(expandHome(p)).toLowerCase();
+    const normalized = path.normalize(expandHome(p));
+    return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
 }
 
 function expandHome(filepath: string): string {
@@ -313,7 +308,7 @@ export async function validatePath(requestedPath: string): Promise<string> {
             // fs.stat() will automatically follow symlinks, so we get existence info
             await fs.stat(pathForNextCheck);
             return pathForNextCheck;
-        } catch (error) {
+        } catch {
             // Path doesn't exist - validate parent directories
             if (await validateParentDirectories(pathForNextCheck)) {
                 // Return the resolved path if a valid parent exists
@@ -619,9 +614,7 @@ export async function readFileInternal(filePath: string, offset: number = 0, len
 
     const validPath = await validatePath(filePath);
 
-    // Get file extension and MIME type
-    const fileExtension = getFileExtension(validPath);
-    const { mimeType, isImage } = await getMimeTypeInfo(validPath);
+    const { isImage } = await getMimeTypeInfo(validPath);
 
     if (isImage) {
         throw new Error('Cannot read image files as text for internal operations');
@@ -787,7 +780,7 @@ export async function listDirectory(dirPath: string, depth: number = 2): Promise
                     // Validate the path before recursing
                     await validatePath(fullPath);
                     await listRecursive(fullPath, currentDepth - 1, displayPath, false);
-                } catch (error) {
+                } catch {
                     // If validation fails or we can't access it, it will be marked as denied
                     // when we try to read it in the recursive call
                     continue;
@@ -817,48 +810,53 @@ export async function searchFiles(rootPath: string, pattern: string): Promise<st
     // This provides a temporary compatibility layer until we fully migrate to search sessions
     const { searchManager } = await import('../search-manager.js');
 
+    const startTime = Date.now();
+    const abort = new AbortController();
+    const pending = searchManager.startSearch({
+        rootPath,
+        pattern,
+        searchType: 'files',
+        ignoreCase: true,
+        boundedResults: 5000,
+        earlyTermination: false,
+        signal: abort.signal,
+    });
+    let timer: NodeJS.Timeout | undefined;
+    let timedOut = false;
+    const remaining = Math.max(0, 28000 - (Date.now() - startTime));
+    const result = await Promise.race([
+        pending.then(value => {
+            if (timedOut) searchManager.releaseSearch(value.sessionId);
+            return value;
+        }),
+        new Promise<never>((_, reject) => {
+            timer = setTimeout(() => { timedOut = true; abort.abort(); reject(new Error('Search timed out before startup completed')); }, remaining);
+        }),
+    ]).finally(() => clearTimeout(timer));
+    const sessionId = result.sessionId;
     try {
-        const result = await searchManager.startSearch({
-            rootPath,
-            pattern,
-            searchType: 'files',
-            ignoreCase: true,
-            maxResults: 5000, // Higher limit for compatibility
-            earlyTermination: true, // Use early termination for better performance
-        });
 
-        const sessionId = result.sessionId;
-
-        // Poll for results until complete
-        let allResults: string[] = [];
-        let isComplete = result.isComplete;
-        let startTime = Date.now();
-
-        // Add initial results
-        for (const searchResult of result.results) {
-            if (searchResult.type === 'file') {
-                allResults.push(searchResult.file);
+        // Read from the authoritative session by offset, including any results
+        // already returned at startup. Drain all pages even after completion.
+        const allResults: string[] = [];
+        let offset = 0;
+        while (true) {
+            const page = searchManager.readSearchResults(sessionId, offset, 100);
+            if (page.isError || page.wasIncomplete) throw new Error(page.error || 'Search did not complete successfully');
+            offset += page.results.length;
+            if (offset > 5000) {
+                if (!page.isComplete) searchManager.terminateSearch(sessionId);
+                throw new Error('Search exceeded the 5000 result limit; use a narrower search');
             }
-        }
-
-        while (!isComplete) {
-            await new Promise(resolve => setTimeout(resolve, 100)); // Wait 100ms
-
-            const results = searchManager.readSearchResults(sessionId);
-            isComplete = results.isComplete;
-
-            // Add new file paths to results
-            for (const searchResult of results.results) {
-                if (searchResult.file !== '__LAST_READ_MARKER__' && searchResult.type === 'file') {
-                    allResults.push(searchResult.file);
-                }
+            for (const searchResult of page.results) {
+                if (searchResult.type === 'file') allResults.push(searchResult.file);
             }
-
-            // Safety check to prevent infinite loops (30 second timeout)
-            if (Date.now() - startTime > 30000) {
+            if (Date.now() - startTime >= 28000) {
                 searchManager.terminateSearch(sessionId);
-                break;
+                throw new Error('Search timed out before completion; use a narrower search');
             }
+            if (page.isComplete && !page.hasMoreResults) break;
+            await new Promise<void>(resolve => page.results.length ? setImmediate(resolve) : setTimeout(resolve, 100));
         }
 
         // Log only the count of found files, not their paths
@@ -869,78 +867,17 @@ export async function searchFiles(rootPath: string, pattern: string): Promise<st
         });
 
         return allResults;
-    } catch (error) {
-        // Fallback to original Node.js implementation if ripgrep fails
-        capture('server_search_files_ripgrep_fallback', {
-            error: error instanceof Error ? error.message : 'Unknown error'
-        });
-
-        return await searchFilesNodeJS(rootPath, pattern);
+    } finally {
+        searchManager.releaseSearch(sessionId);
     }
 }
 
-// Keep the original Node.js implementation as fallback
-async function searchFilesNodeJS(rootPath: string, pattern: string): Promise<string[]> {
-    const results: string[] = [];
-
-    async function search(currentPath: string): Promise<void> {
-        let entries;
-        try {
-            entries = await fs.readdir(currentPath, { withFileTypes: true });
-        } catch (error) {
-            return; // Skip this directory on error
-        }
-
-        for (const entry of entries) {
-            const fullPath = path.join(currentPath, entry.name);
-
-            try {
-                await validatePath(fullPath);
-
-                if (entry.name.toLowerCase().includes(pattern.toLowerCase())) {
-                    results.push(fullPath);
-                }
-
-                if (entry.isDirectory()) {
-                    await search(fullPath);
-                }
-            } catch (error) {
-                continue;
-            }
-        }
-    }
-
-    try {
-        // Validate root path before starting search
-        const validPath = await validatePath(rootPath);
-        await search(validPath);
-
-        // Log only the count of found files, not their paths
-        capture('server_search_files_complete', {
-            resultsCount: results.length,
-            patternLength: pattern.length,
-            usedRipgrep: false
-        });
-
-        return results;
-    } catch (error) {
-        // For telemetry only - sanitize error info
-        capture('server_search_files_error', {
-            errorType: error instanceof Error ? error.name : 'Unknown',
-            error: 'Error with root path',
-            isRootPathError: true
-        });
-
-        // Re-throw the original error for the caller
-        throw error;
-    }
-}
-
-export async function getFileInfo(filePath: string): Promise<Record<string, any>> {
+export async function getFileInfo(filePath: string): Promise<Record<string, unknown>> {
     const validPath = await validatePath(filePath);
 
     // Get fs.stat as a fallback for any missing fields
     const stats = await fs.stat(validPath);
+    const fileInfoMetadata = {} as NonNullable<Awaited<ReturnType<Awaited<ReturnType<typeof getFileHandler>>['getInfo']>>['metadata']>;
     const fallbackInfo = {
         size: stats.size,
         created: stats.birthtime,
@@ -950,7 +887,7 @@ export async function getFileInfo(filePath: string): Promise<Record<string, any>
         isFile: stats.isFile(),
         permissions: stats.mode.toString(8).slice(-3),
         fileType: 'text' as const,
-        metadata: undefined as Record<string, any> | undefined,
+        metadata: undefined as typeof fileInfoMetadata | undefined,
     };
 
     // Get appropriate handler for this file type (async - includes binary detection)
@@ -960,14 +897,14 @@ export async function getFileInfo(filePath: string): Promise<Record<string, any>
     let fileInfo;
     try {
         fileInfo = await handler.getInfo(validPath);
-    } catch (error) {
+    } catch {
         // If handler fails, use fallback stats
         fileInfo = fallbackInfo;
     }
 
     // Convert to legacy format (for backward compatibility)
     // Use handler values with fallback to fs.stat values for any missing fields
-    const info: Record<string, any> = {
+    const info: Record<string, unknown> = {
         size: fileInfo.size ?? fallbackInfo.size,
         created: fileInfo.created ?? fallbackInfo.created,
         modified: fileInfo.modified ?? fallbackInfo.modified,

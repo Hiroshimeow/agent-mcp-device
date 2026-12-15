@@ -36,6 +36,13 @@ export async function handleStartSearch(args: unknown): Promise<ServerResult> {
       literalSearch: parsed.data.literalSearch,
     });
 
+    if (result.isError) {
+      return {
+        content: [{ type: 'text', text: `Error in search session ${result.sessionId}: ${result.error || 'Search did not complete successfully'}` }],
+        isError: true,
+      };
+    }
+
     const searchTypeText = parsed.data.searchType === 'content' ? 'content search' : 'file search';
     
     let output = `Started ${searchTypeText} session: ${result.sessionId}\n`;
@@ -152,13 +159,11 @@ export async function handleGetMoreSearchResults(args: unknown): Promise<ServerR
       parsed.data.length
     );
     
-    // Only return error if we have no results AND there's an actual error
-    // Permission errors should not block returning found results
-    if (results.isError && results.totalResults === 0 && results.error?.trim()) {
+    if (results.isError) {
       return {
         content: [{
           type: "text",
-          text: `Search session ${parsed.data.sessionId} encountered an error: ${results.error}`
+          text: `Search session ${parsed.data.sessionId} encountered an error: ${results.error || 'Search did not complete successfully'}`
         }],
         isError: true,
       };

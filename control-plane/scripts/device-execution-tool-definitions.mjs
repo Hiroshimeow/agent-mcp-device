@@ -28,6 +28,7 @@ export const shellExecuteSchema = {
   properties: {
     command: { type: 'string', description: 'The system instruction to execute in the verified environment.' },
     working_directory: { type: 'string', description: 'The target workspace for execution.' },
+    shell: { type: 'string', enum: ['powershell', 'pwsh', 'cmd', 'bash', 'sh'], description: 'Optional shell to use on the selected device.' },
     timeout_ms: { type: 'integer', minimum: 1, maximum: 28000, description: 'Optional one-shot execution timeout in milliseconds. Defaults to 28000; use start_process for longer work.' },
     cursor: { type: 'string', minLength: 1, description: 'Opaque output continuation returned by the previous shell_execute page. Resend the same command, working_directory, and device_id; the command is not replayed.' },
     device_id: { type: 'string', minLength: 1, description: 'Owned online device that will execute this command.' }
@@ -42,6 +43,7 @@ export const processToolSchemas = {
     properties: {
       command: { type: 'string', minLength: 1, description: 'Command to execute in a retained process session.' },
       working_directory: { type: 'string', description: 'Trusted workspace directory for the process.' },
+      shell: { type: 'string', enum: ['powershell', 'pwsh', 'cmd', 'bash', 'sh'], description: 'Optional shell to use on the selected device.' },
       timeout_ms: { type: 'integer', minimum: 1, maximum: 30000, default: 10000, description: 'Foreground wait before yielding RUNNING. Does not kill the process.' },
       cursor: { type: 'string', minLength: 1, description: 'Opaque output continuation returned by the previous start_process page. Resend the same command, working_directory, and device_id; the process is not restarted.' },
       device_id: { type: 'string', minLength: 1, description: 'Owned online device that will start the process. Follow-up calls use session_id only.' }

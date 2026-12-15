@@ -290,6 +290,84 @@ test('P02 H07 authenticated skill catalog known-version hit loads only fixture-f
     assert.equal(JSON.stringify(loaded).includes('Never load in H07.'), false);
   } finally { fs.readFileSync = originalReadFileSync; await f.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
+test('legacy stateful MCP exposes ambiguous and unsent Device outcomes', async () => {
+  const f = await setup({ stateful: true, profile: 'yolo' });
+  const deviceId = 'legacy-effect-fixture';
+  const pair = generateKeyPairSync('ed25519');
+  const publicKeyPem = pair.publicKey.export({ type: 'spki', format: 'pem' }).toString();
+  const store = createDeviceStore({ dbPath: f.runtime.dbPath });
+  store.enroll({ deviceId, publicKeyPem, ownerAccountId: f.account.accountId });
+  store.close();
+  let endpoint;
+  let effects = 0;
+  try {
+    endpoint = await f.runtime.broker.attachLocalDevice({ deviceId, publicKeyPem,
+      signChallenge: nonce => sign(null, buildDeviceAuthChallenge({ deviceId, nonce }), pair.privateKey).toString('base64'),
+      capabilities: ['shell_execute'], runtimeReady: true, executionRuntimeGeneration: 'legacy-effect-generation',
+      invoke: async () => { effects++; endpoint.close(); return await new Promise(() => {}); } });
+    const init = await legacyMessage(f.base, f.token, { jsonrpc: '2.0', id: 6000, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'legacy-effect-test', version: '1' } } });
+    assert.equal(init.status, 200, await init.clone().text());
+    const sessionId = init.headers.get('mcp-session-id');
+    assert.ok(sessionId);
+    await init.text();
+    const body = id => ({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'shell_execute', arguments: { device_id: deviceId, command: 'printf effect', working_directory: f.dir, shell: 'sh' } } });
+    const first = await legacyMessage(f.base, f.token, body(6001), sessionId);
+    const firstText = await first.text();
+    assert.equal(first.status, 200, firstText);
+    assert.match(firstText, /UNKNOWN_EFFECT/);
+    assert.match(firstText, /retrySafe/);
+    const second = await legacyMessage(f.base, f.token, body(6002), sessionId);
+    const secondText = await second.text();
+    assert.equal(second.status, 200, secondText);
+    assert.match(secondText, /not_dispatched/);
+    assert.equal(effects, 1);
+  } finally {
+    endpoint?.close();
+    await f.close();
+  }
+});
+
+test('legacy stateful MCP list_devices supports summary without changing full default', async () => {
+  const f = await setup({ stateful: true, profile: 'yolo' });
+  const store = createDeviceStore({ dbPath: f.runtime.dbPath });
+  const endpoints = [];
+  try {
+    for (const [deviceId, platform, pathStyle] of [['legacy-a', 'linux', 'posix'], ['legacy-b', 'win32', 'windows']]) {
+      const pair = generateKeyPairSync('ed25519');
+      const publicKeyPem = pair.publicKey.export({ type: 'spki', format: 'pem' }).toString();
+      store.enroll({ deviceId, publicKeyPem, ownerAccountId: f.account.accountId, deviceName: deviceId, platform, pathStyle });
+      endpoints.push(await f.runtime.broker.attachLocalDevice({ deviceId, publicKeyPem, platform, pathStyle,
+        signChallenge: nonce => sign(null, buildDeviceAuthChallenge({ deviceId, nonce }), pair.privateKey).toString('base64'),
+        capabilities: ['read_text_file'], runtimeReady: true, executionRuntimeGeneration: 'legacy-summary', invoke: async () => ({}) }));
+    }
+    const init = await legacyMessage(f.base, f.token, { jsonrpc: '2.0', id: 6100, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'legacy-summary-test', version: '1' } } });
+    assert.equal(init.status, 200);
+    const sessionId = init.headers.get('mcp-session-id');
+    assert.ok(sessionId);
+    await init.text();
+    const call = async (id, args) => {
+      const response = await legacyMessage(f.base, f.token, { jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'list_devices', arguments: args } }, sessionId);
+      const raw = await response.text();
+      assert.equal(response.status, 200, raw);
+      const json = raw.startsWith('data:') || raw.startsWith('event:') ? raw.match(/^data:\s*(.+)$/m)?.[1] : raw;
+      return JSON.parse(json).result;
+    };
+    const full = await call(6101, {});
+    assert.ok(full.structuredContent.devices[0].capabilities);
+    const first = await call(6102, { detail: 'summary', limit: 1, path_hint: 'C:\\fixture' });
+    assert.deepEqual(Object.keys(first.structuredContent.devices[0]).sort(), ['device_id', 'device_name', 'online', 'platform']);
+    assert.equal(first.structuredContent.selected_device_id, 'legacy-b');
+    assert.equal(JSON.parse(first.content[0].text).selected_device_id, 'legacy-b');
+    const second = await call(6103, { detail: 'summary', limit: 1, cursor: first.structuredContent.nextCursor });
+    assert.deepEqual([first.structuredContent.devices[0].device_id, second.structuredContent.devices[0].device_id], ['legacy-a', 'legacy-b']);
+    assert.equal(second.structuredContent.nextCursor, null);
+  } finally {
+    for (const endpoint of endpoints) endpoint.close();
+    store.close();
+    await f.close();
+  }
+});
+
 test('P02 H03 authenticated list_devices route paginates eight owned devices and excludes foreign/revoked inventory', async t => {
   const f = await setup({ stateful: false, profile: 'yolo' });
   const deviceStore = createDeviceStore({ dbPath: f.runtime.dbPath });
@@ -331,7 +409,11 @@ test('P02 H03 authenticated list_devices route paginates eight owned devices and
       const result = envelope.result.structuredContent;
       assert.ok(result);
       const textResult = envelope.result.content.find(item => item.type === 'text')?.text;
-      assert.equal(textResult, `Listed ${result.devices.length} of ${result.total} devices${result.truncated ? '; more available' : ''}.`);
+      const textInventory = JSON.parse(textResult);
+      assert.deepEqual(textInventory.devices, result.devices.map(({ device_id, device_name, platform, online }) => ({ device_id, device_name, platform, online })));
+      assert.equal(textInventory.nextCursor, result.nextCursor);
+      assert.equal(textInventory.truncated, result.truncated);
+      assert.equal(textInventory.total, result.total);
       assert.doesNotThrow(() => JSON.stringify(result));
       pageSizes.push(result.devices.length);
       assert.equal(result.total, 8);
@@ -348,9 +430,36 @@ test('P02 H03 authenticated list_devices route paginates eight owned devices and
     assert.deepEqual(pageSizes, [3,3,2]);
     assert.equal(new Set(seen).size, 8);
     assert.deepEqual(seen, identities);
+    const compactResponse = await modernRequest(f.base, f.token, 'list_devices', { limit: 3, detail: 'summary', path_hint: 'C:\\Users\\fixture\\project' }, 5397);
+    const compact = (await compactResponse.json()).result;
+    assert.equal(compact.structuredContent.selected_device_id, 'fixture-g6');
+    assert.equal(compact.structuredContent.total, 8);
+    assert.ok(compact.structuredContent.devices.every(device => Object.keys(device).sort().join(',') === 'device_id,device_name,online,platform'));
+    assert.deepEqual(JSON.parse(compact.content[0].text).devices, compact.structuredContent.devices);
+    if (process.env.SPEC009_MEASURE_INVENTORY === '1') {
+      const measurementResponse = await modernRequest(f.base, f.token, 'list_devices', { limit: 100 }, 5398);
+      const raw = await measurementResponse.text();
+      const measured = JSON.parse(raw).result;
+      assert.equal(measured.structuredContent.devices.length, 8);
+      const text = measured.content.filter(block => block.type === 'text').map(block => block.text).join('\n');
+      t.diagnostic(JSON.stringify({ fixture: '8-owned-devices', protocol: '2026-07-28', responseBytes: Buffer.byteLength(raw), textBytes: Buffer.byteLength(text), structuredBytes: Buffer.byteLength(JSON.stringify(measured.structuredContent)), text, textContainsDeviceId: identities.some(id => text.includes(id)) }));
+      const compactRaw = await (await modernRequest(f.base, f.token, 'list_devices', { limit: 100, detail: 'summary' }, 5396)).text();
+      const compactMeasured = JSON.parse(compactRaw).result;
+      assert.equal(compactMeasured.structuredContent.devices.length, 8);
+      t.diagnostic(JSON.stringify({ fixture: '8-owned-devices-summary', responseBytes: Buffer.byteLength(compactRaw), textBytes: Buffer.byteLength(compactMeasured.content[0].text), structuredBytes: Buffer.byteLength(JSON.stringify(compactMeasured.structuredContent)) }));
+      if (process.env.SPEC009_PI_MCP_ADAPTER) {
+        const { convertMcpResult } = await import(process.env.SPEC009_PI_MCP_ADAPTER);
+        const converted = await convertMcpResult('fixture', 'list_devices', measured);
+        const modelText = converted.content.filter(block => block.type === 'text').map(block => block.text).join('\n');
+        assert.deepEqual(JSON.parse(modelText).devices.map(device => device.device_id), identities);
+        assert.deepEqual(converted.structuredContent.structuredContent, measured.structuredContent);
+        t.diagnostic(JSON.stringify({ client: 'installed-pi-mcp-adapter', modelContentBytes: Buffer.byteLength(modelText), idCount: JSON.parse(modelText).devices.length }));
+      }
+    }
     const selectedResponse = await modernRequest(f.base, f.token, 'list_devices', { limit: 3, path_hint: 'C:\\Users\\fixture\\project' }, 5399);
     const selectedEnvelope = await selectedResponse.json();
     const selected = selectedEnvelope.result.structuredContent;
+    assert.equal(JSON.parse(selectedEnvelope.result.content[0].text).selected_device_id, 'fixture-g6');
     assert.equal(selected.selected_device_id, 'fixture-g6');
     assert.equal(selected.devices.length, 3);
     assert.equal(selected.devices.some(device => device.device_id === 'fixture-g6'), false);

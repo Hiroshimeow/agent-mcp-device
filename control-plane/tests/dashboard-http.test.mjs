@@ -393,6 +393,110 @@ test('dashboard session pagination is stable, account-scoped, and hides unresolv
   } finally { await f.close(); }
 });
 
+test('dashboard shows fixed duration for completed calls and live elapsed time for pending calls', async () => {
+  const f = await fixture();
+  try {
+    const sessionId = 'duration-session';
+    f.usageStore.openActivitySession({ activitySessionId: sessionId, accountId: f.alice.accountId, clientId: 'fixture' });
+    const start = Date.now() - 60000;
+    const completed = f.usageStore.startSessionToolCall({ accountId: f.alice.accountId, activitySessionId: sessionId, tool: 'done_tool', startedAt: start });
+    f.setUsageNow(start + 5000);
+    f.usageStore.finishSessionToolCall(completed, { success: true });
+    f.usageStore.startSessionToolCall({ accountId: f.alice.accountId, activitySessionId: sessionId, tool: 'pending_tool', startedAt: start });
+    const html = await (await fetch(f.base + '/dashboard?session_query=duration-session', { headers: { cookie: f.aliceCookie } })).text();
+    assert.match(html, /<code>done_tool<\/code>[\s\S]*?<td>5s<\/td><td>success/);
+    assert.match(html, /<code>pending_tool<\/code>[\s\S]*?<td data-elapsed-start="\d+">/);
+  } finally { await f.close(); }
+});
+
+test('dashboard keeps an older running call visible among recent completed calls', async () => {
+  const f = await fixture();
+  try {
+    const sessionId = 'active-priority-session';
+    const accountId = f.alice.accountId;
+    f.usageStore.openActivitySession({ activitySessionId: sessionId, accountId, clientId: 'fixture' });
+    f.usageStore.startSessionToolCall({ accountId, activitySessionId: sessionId, tool: 'long_running_tool' });
+    for (let i = 0; i < 20; i++) {
+      const call = f.usageStore.startSessionToolCall({ accountId, activitySessionId: sessionId, tool: 'finished_tool_' + i });
+      f.usageStore.finishSessionToolCall(call, { success: true });
+    }
+    const html = await (await fetch(f.base + '/dashboard?session_query=active-priority-session', { headers: { cookie: f.aliceCookie } })).text();
+    assert.match(html, /<code>long_running_tool<\/code>/);
+    assert.match(html, /Active calls:<\/strong> 1/);
+  } finally { await f.close(); }
+});
+
+test('dashboard pages all running calls for an owned session without exposing another account', async () => {
+  const f = await fixture();
+  try {
+    const sessionId = 'many-running-calls';
+    f.usageStore.openActivitySession({ activitySessionId: sessionId, accountId: f.alice.accountId, clientId: 'fixture' });
+    for (let i = 0; i < 45; i++) f.usageStore.startSessionToolCall({
+      accountId: f.alice.accountId, activitySessionId: sessionId,
+      tool: 'concurrent_tool_' + String(i).padStart(2, '0'), requestId: 'request-' + i
+    });
+    const dashboard = await (await fetch(f.base + '/dashboard?session_query=many-running-calls', { headers: { cookie: f.aliceCookie } })).text();
+    assert.match(dashboard, /href="\/dashboard\/sessions\/many-running-calls\/calls"/);
+    let url = '/dashboard/sessions/many-running-calls/calls';
+    const names = [];
+    for (let page = 0; url; page++) {
+      assert.ok(page < 3);
+      const res = await fetch(f.base + url, { headers: { cookie: f.aliceCookie } });
+      assert.equal(res.status, 200);
+      const html = await res.text();
+      names.push(...[...html.matchAll(/<code>(concurrent_tool_\d+)<\/code>/g)].map(match => match[1]));
+      url = html.match(/href="([^\"]+)"[^>]*>Next calls<\/a>/)?.[1].replaceAll('&amp;', '&') || null;
+    }
+    assert.equal(names.length, 45);
+    assert.equal(new Set(names).size, 45);
+    assert.equal((await fetch(f.base + '/dashboard/sessions/many-running-calls/calls', { headers: { cookie: f.bobCookie } })).status, 404);
+    assert.equal((await fetch(f.base + '/dashboard/sessions/many-running-calls/calls?before=invalid', { headers: { cookie: f.aliceCookie } })).status, 400);
+  } finally { await f.close(); }
+});
+
+test('running-call cursor keeps its position as calls start and finish', async () => {
+  const f = await fixture();
+  try {
+    const accountId = f.alice.accountId, activitySessionId = 'changing-calls';
+    f.usageStore.openActivitySession({ accountId, activitySessionId, clientId: 'fixture' });
+    const handles = Array.from({ length: 25 }, (_, i) => f.usageStore.startSessionToolCall({ accountId, activitySessionId, tool: 'tool_' + i }));
+    const first = f.usageStore.getPendingSessionCallsPage(accountId, activitySessionId);
+    assert.equal(first.calls.length, 20);
+    f.usageStore.finishSessionToolCall(handles[0], { success: true });
+    f.usageStore.startSessionToolCall({ accountId, activitySessionId, tool: 'new_tool' });
+    const next = f.usageStore.getPendingSessionCallsPage(accountId, activitySessionId, String(first.nextBefore));
+    assert.deepEqual(next.calls.map(call => call.tool), ['tool_4', 'tool_3', 'tool_2', 'tool_1']);
+    assert.equal(next.nextBefore, null);
+    assert.equal(f.usageStore.getPendingSessionCallsPage(accountId, activitySessionId).calls[0].tool, 'new_tool');
+  } finally { await f.close(); }
+});
+
+test('browser can browse running calls on a narrow screen without executing tool labels', { skip: process.env.SPEC009_BROWSER_TEST !== '1' }, async () => {
+  const puppeteer = (await import('puppeteer')).default;
+  const f = await fixture();
+  let browser;
+  try {
+    const accountId = f.alice.accountId, activitySessionId = 'browser-calls';
+    f.usageStore.openActivitySession({ accountId, activitySessionId, clientId: 'fixture' });
+    for (let i = 0; i < 25; i++) f.usageStore.startSessionToolCall({ accountId, activitySessionId, tool: i === 0 ? '<img src=x onerror=alert(1)>' : 'tool_' + i });
+    browser = await puppeteer.launch({ executablePath: '/usr/bin/google-chrome', headless: true, args: ['--no-sandbox'] });
+    const page = await browser.newPage();
+    await page.setViewport({ width: 360, height: 800 });
+    const [name, value] = f.aliceCookie.split('=');
+    await page.setCookie({ name, value, url: f.base });
+    let dialogs = 0;
+    page.on('dialog', dialog => { dialogs++; void dialog.dismiss(); });
+    await page.goto(f.base + '/dashboard?session_query=browser-calls', { waitUntil: 'networkidle0' });
+    await Promise.all([page.waitForNavigation({ waitUntil: 'networkidle0' }), page.click('a[href="/dashboard/sessions/browser-calls/calls"]')]);
+    assert.equal(await page.$$eval('tbody tr', rows => rows.length), 20);
+    await Promise.all([page.waitForNavigation({ waitUntil: 'networkidle0' }), page.click('a[href*="?before="]')]);
+    assert.equal(await page.$$eval('tbody tr', rows => rows.length), 5);
+    assert.match(await page.$eval('tbody', node => node.textContent), /<img src=x onerror=alert\(1\)>/);
+    assert.equal(await page.$$eval('tbody img', nodes => nodes.length), 0);
+    assert.equal(dialogs, 0);
+  } finally { if (browser) await browser.close(); await f.close(); }
+});
+
 test('dashboard D03 never promotes a caller-claimed agent label and D04 counts all pending calls beyond detail cap', async () => {
   const f = await fixture();
   try {

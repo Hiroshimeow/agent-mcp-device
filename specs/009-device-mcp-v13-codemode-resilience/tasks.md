@@ -2,6 +2,16 @@
 
 **Status 2026-12-09:** all OPEN. Check only with actual SHA, raw test/log evidence and independent verification. P07 release and this new feature are separate gates.
 
+## MCP `md` audit intake (2026-12-14, G8)
+
+The operator's 22 findings (C1-C2, M1-M16, N1-N4) are mapped individually in [MCP-MD-AUDIT-CROSSWALK-20261214.md](MCP-MD-AUDIT-CROSSWALK-20261214.md). This is an **additional acceptance checklist** under the existing D009-001..027 ownership; it does not mark any D009 item DONE. Investigate measured behavior and exact public Gateway/Device schemas, preserve backwards compatibility, run negative authorization and cross-client tests, and record genuine source hashes before closing each finding. The live public connector currently exposes 19 actions with descriptions, so historical M1 is a verification target, not an automatic new defect.
+
+## Additional scope: harness research, tool noise and agent visibility
+- [ ] Compare MCP Device with major harnesses and Desktop Commander using primary sources and deployed client versions; keep findings and open questions in [HARNESS-RESEARCH-G8.md](HARNESS-RESEARCH-G8.md).
+- [ ] Measure Device, Gateway, MCP wire and model-visible output separately on representative inventories and concurrent workloads; compare nonbreaking projection, harness-side presentation and progressive disclosure before choosing defaults.
+- [ ] Improve concurrent tool-call visibility with explicit invocation/session context, accurate lifecycle states and safe unknown attribution; verify isolation, escaping and out-of-order events.
+- [ ] Evaluate optional harness adapters for actual agent attribution with deterministic correlation and explicit provenance; do not infer agent identity from OAuth application, MCP session or unverified metadata.
+
 ## P0: Historic P07 continuation (release evidence)
 - [ ] **D009-001 [PLAN]** Confirm original `device-mcp-v13-p07-20261201` manifest, latest REVIEW hop 14 prompt and substantive PLAN turn 6 report; reconcile all newer reports, verify old task BLOCKED/non-writer. Verify current repository/source/production ownership and rollback.
 - [ ] **D009-002 [TEST]** Verify actual continuous P07 12h monitor log and final runtime identity; perform read-only fresh health/cross-client probes; classify gaps and failed/expired samples. Do not reuse stale PASS.

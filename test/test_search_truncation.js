@@ -6,6 +6,9 @@ import { handleStartSearch, handleGetMoreSearchResults, handleStopSearch } from 
  */
 async function searchAndWaitForCompletion(searchArgs, timeout = 30000) {
   const result = await handleStartSearch(searchArgs);
+  if (result.isError && result.content[0].text.includes('5000 result limit')) {
+    return { initialResult: result, finalResult: result };
+  }
   
   // Extract session ID from result with tighter regex
   const sessionIdMatch = result.content[0].text.match(/Started .* session:\s*([a-zA-Z0-9_-]+)/);
@@ -25,6 +28,9 @@ async function searchAndWaitForCompletion(searchArgs, timeout = 30000) {
       }
       
       if (moreResults.isError) {
+        if (moreResults.content[0].text.includes('5000 result limit')) {
+          return { initialResult: result, finalResult: moreResults, sessionId };
+        }
         throw new Error(`Search failed: ${moreResults.content[0].text}`);
       }
       
@@ -70,6 +76,8 @@ async function testSearchTruncation() {
         const apiLimit = 1048576; // 1 MiB
         if (combinedLength > apiLimit) {
             console.log('⚠️  Combined results quite large - may need truncation handling');
+        } else if (finalResult.isError) {
+            console.log('✅ Search explicitly reported the result limit');
         } else if (finalResult.content[0].text.includes('Results truncated')) {
             console.log('✅ Results properly truncated with warning message');
             const truncationIndex = finalResult.content[0].text.indexOf('Results truncated');

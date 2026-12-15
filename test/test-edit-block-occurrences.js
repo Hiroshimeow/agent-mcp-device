@@ -284,19 +284,12 @@ async function testEmptySearchString() {
   
   try {
     // Try to use an empty search string
-    const result = await handleEditBlock({
+    await assert.rejects(handleEditBlock({
       file_path: CONTEXT_TEST_FILE,
       old_string: '',
       new_string: 'This replacement should not be applied.',
       expected_replacements: 1
-    });
-    
-    // Check that we got the appropriate error message
-    assert.strictEqual(result.content[0].type, 'text', 'Result should be text');
-    assert.ok(
-      result.content[0].text.includes('Empty search strings are not allowed'),
-      'Should report that empty search strings are not allowed'
-    );
+    }), /Must provide either/);
     
     console.log('✓ Test correctly rejected empty search string');
   } catch (error) {
@@ -351,7 +344,7 @@ export default async function runTests() {
 
 // If this file is run directly (not imported), execute the test
 if (import.meta.url === `file://${process.argv[1]}`) {
-  runTests().catch(error => {
+  runTests().then(success => { if (!success) process.exitCode = 1; }).catch(error => {
     console.error('❌ Unhandled error:', error);
     process.exit(1);
   });

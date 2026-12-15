@@ -416,7 +416,8 @@ export function createDeviceBroker(options = {}) {
       pending.delete(requestId);
       if (pendingByWireRequestId.get(entry.wireRequestId) === entry) pendingByWireRequestId.delete(entry.wireRequestId);
       noteActivityFinished(entry.deviceId, entry.tool, outcome);
-      entry.reject(deviceBrokerError(reason, code));
+      // A pending wire request may already have taken effect on the Device.
+      entry.reject(deviceBrokerError(reason, code, 'ambiguous'));
     }
   }
 
@@ -779,7 +780,7 @@ export function createDeviceBroker(options = {}) {
         device_id: current.deviceId,
         connection_epoch: current.connectionEpoch,
         timestamp: Date.now(),
-        payload: statusPayload(current)
+        payload: { ...statusPayload(current), heartbeat_ack_supported: true }
       });
     } catch { return authFailure(ws, 'device authorization changed'); }
   }
@@ -822,6 +823,13 @@ export function createDeviceBroker(options = {}) {
     if (message.type === 'heartbeat') {
       applyRuntimeState(device, message.payload || {});
       usageStore?.touch(device.deviceId);
+      const heartbeatId = message.payload?.heartbeat_id;
+      if (message.connection_epoch === ws.connectionEpoch && typeof heartbeatId === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(heartbeatId)) {
+        sendDeviceMessage(ws, {
+          type: 'heartbeat_ack', device_id: device.deviceId, connection_epoch: device.connectionEpoch,
+          timestamp: Date.now(), payload: { heartbeat_id: heartbeatId }
+        });
+      }
       sendStatusSnapshot(ws, device);
       return;
     }
@@ -1372,7 +1380,7 @@ export function createDeviceBroker(options = {}) {
           if (pendingByWireRequestId.get(wireRequestId) === entry) pendingByWireRequestId.delete(wireRequestId);
           noteActivityFinished(device.deviceId, tool, 'cancelled');
         }
-        settleReject(deviceBrokerError('Device request was cancelled by the MCP client.', 'REQUEST_CANCELLED', 'ambiguous'));
+        settleReject(deviceBrokerError('Device request was cancelled by the MCP client.', 'REQUEST_CANCELLED', entry ? 'ambiguous' : 'not_dispatched'));
       };
       if (signal?.aborted) { onAbort(); return; }
       if (signal?.addEventListener) signal.addEventListener('abort', onAbort, { once: true });

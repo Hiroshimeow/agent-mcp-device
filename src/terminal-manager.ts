@@ -448,6 +448,7 @@ export class TerminalManager {
       const resolveOnce = (result: CommandExecutionResult) => {
         if (resolved) return;
         resolved = true;
+        if (typeof shellToUse === 'string') result.shellResolved = shellToUse;
         result.encodingLoss ??= encodingLoss;
         if (session.outputLines.length > 0) {
           const lineIndex = session.outputLines.length - 1;

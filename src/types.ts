@@ -48,6 +48,7 @@ export interface CommandExecutionResult {
   pid: number;
   output: string;
   isBlocked: boolean;
+  shellResolved?: string;
   exitCode?: number | null;
   errorCode?: CommandExecutionErrorCode;
   encodingLoss?: boolean;

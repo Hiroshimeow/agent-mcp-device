@@ -142,7 +142,8 @@ async function runShell(
     }
 
     const config = await configManager.getConfig();
-    const configuredShell = String(args.shell || config.defaultShell || '').trim();
+    const requestedExplicitShell = normalizeSafeProcessShell(args.shell);
+    const configuredShell = String(requestedExplicitShell || config.defaultShell || '').trim();
     const requestedShell = configuredShell || (process.platform === 'win32' ? process.env.COMSPEC || 'cmd.exe' : process.env.SHELL || '/bin/sh');
     const shell = resolveExecutable(requestedShell);
     if (!shell) {
@@ -581,7 +582,7 @@ export class GatewayToolAdapter {
                 working_directory: workingDirectory,
                 ...(shell ? { shell } : {})
             });
-            return { ...result, pid: parsePid(result), session_id: String(parsePid(result)) };
+            return { ...result, pid: parsePid(result), session_id: String(parsePid(result)), shellResolved: result._meta?.shellResolved };
         }
         if (tool === 'read_process_output') {
             const parsedPid = this.parseSessionPid(args.session_id, tool);

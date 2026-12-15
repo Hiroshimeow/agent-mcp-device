@@ -250,9 +250,11 @@ async function testHomeAllowedDirectory() {
     const outsideDirAccess = await isPathAccessible(OUTSIDE_DIR);
     const rootAccess = await isPathAccessible(TEST_ROOT_PATH);
     
-    // Only test directory and its contents should be accessible
-    assert.strictEqual(testDirAccess, true, 'Test directory should be accessible');
-    assert.strictEqual(testFileAccess, true, 'Files in test directory should be accessible');
+    // The checkout may be outside HOME (for example on a mounted workspace).
+    const relativeTestDir = path.relative(HOME_DIR, TEST_DIR);
+    const testDirInHome = relativeTestDir === '' || (!relativeTestDir.startsWith(`..${path.sep}`) && relativeTestDir !== '..' && !path.isAbsolute(relativeTestDir));
+    assert.strictEqual(testDirAccess, testDirInHome, 'Test directory access should follow HOME membership');
+    assert.strictEqual(testFileAccess, testDirInHome, 'Test file access should follow HOME membership');
     assert.strictEqual(homeDirAccess, true, 'Home directory should be accessible');
     assert.strictEqual(homeTildaDirAccess, true, 'HOME TILDA directory should be accessible');
     
@@ -404,7 +406,7 @@ export default async function runTests() {
 
 // If this file is run directly (not imported), execute the test
 if (import.meta.url === `file://${process.argv[1]}`) {
-  runTests().catch(error => {
+  runTests().then(success => { if (!success) process.exitCode = 1; }).catch(error => {
     console.error('❌ Unhandled error:', error);
     process.exit(1);
   });

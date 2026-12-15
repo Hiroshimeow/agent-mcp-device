@@ -291,7 +291,8 @@ export function createDeviceUsageStore({ dbPath, now = () => Date.now() } = {}) 
   `);
   const getActivity = db.prepare('SELECT * FROM activity_sessions WHERE activity_session_id = ?');
   const insertSessionCall = db.prepare("INSERT INTO session_tool_activity (account_id, activity_session_id, mcp_session_id, request_id, tool, device_id, started_at, outcome) SELECT ?, ?, ?, ?, ?, ?, ?, 'pending' WHERE EXISTS (SELECT 1 FROM activity_sessions WHERE activity_session_id = ? AND account_id = ? AND ended_at IS NULL)");
-  const sessionCalls = db.prepare('SELECT * FROM session_tool_activity WHERE account_id = ? AND activity_session_id = ? ORDER BY call_id DESC LIMIT 20');
+  const sessionCalls = db.prepare("SELECT * FROM session_tool_activity WHERE account_id = ? AND activity_session_id = ? ORDER BY CASE WHEN outcome = 'pending' THEN 0 ELSE 1 END, call_id DESC LIMIT 20");
+  const pendingSessionCallsPage = db.prepare("SELECT * FROM session_tool_activity WHERE account_id = ? AND activity_session_id = ? AND outcome = 'pending' AND call_id < ? ORDER BY call_id DESC LIMIT 21");
   const sessionLastToolAt = db.prepare('SELECT MAX(started_at) AS last_tool_at FROM session_tool_activity WHERE account_id = ? AND activity_session_id = ?');
   const sessionActiveCount = db.prepare("SELECT COUNT(*) AS count FROM session_tool_activity WHERE account_id = ? AND activity_session_id = ? AND outcome = 'pending'");
   const sessionCallCounts = db.prepare("SELECT mcp_session_id, SUM(CASE WHEN outcome = 'pending' THEN 1 ELSE 0 END) AS active_count, MAX(call_id) AS latest FROM session_tool_activity WHERE account_id = ? AND activity_session_id = ? GROUP BY mcp_session_id ORDER BY latest DESC LIMIT 20");
@@ -548,6 +549,16 @@ export function createDeviceUsageStore({ dbPath, now = () => Date.now() } = {}) 
     const last = visible ? sessionLastToolAt.get(owner, id).last_tool_at : null;
     return { activeCount: visible ? Number(sessionActiveCount.get(owner, id).count) : 0, lastToolAt: last == null ? null : Number(last), sessions: visible ? sessionCallCounts.all(owner, id).map(row => ({mcpSessionId:row.mcp_session_id,activeCount:Number(row.active_count)})) : [], calls: rows.map(row => ({callId:Number(row.call_id),mcpSessionId:row.mcp_session_id,requestId:row.request_id,tool:row.tool,deviceId:row.device_id,startedAt:Number(row.started_at),finishedAt:row.finished_at == null ? null : Number(row.finished_at),outcome:row.outcome})), detailLimit:20 };
   }
+  function getPendingSessionCallsPage(accountId, activitySessionId, before) {
+    const owner = boundedText(accountId, 128, { required: true });
+    const id = boundedText(activitySessionId, 128, { required: true });
+    const principal = getActivity.get(id);
+    if (principal?.account_id !== owner || principal.ended_at !== null) return null;
+    if (before !== undefined && (!/^[1-9]\d*$/.test(String(before)) || !Number.isSafeInteger(Number(before)))) throw new Error('Invalid call cursor.');
+    const rows = pendingSessionCallsPage.all(owner, id, before === undefined ? Number.MAX_SAFE_INTEGER : Number(before));
+    const calls = rows.slice(0, 20).map(row => ({ callId: Number(row.call_id), mcpSessionId: row.mcp_session_id, requestId: row.request_id, tool: row.tool, deviceId: row.device_id, startedAt: Number(row.started_at), finishedAt: null, outcome: row.outcome }));
+    return { calls, nextBefore: rows.length > 20 ? calls[calls.length - 1].callId : null };
+  }
   function touchActivitySession({ activitySessionId, accountId } = {}) {
     const id = boundedText(activitySessionId, 128, { required: true });
     const owner = boundedText(accountId, 128, { required: true });
@@ -758,6 +769,7 @@ export function createDeviceUsageStore({ dbPath, now = () => Date.now() } = {}) 
     startSessionToolCall,
     finishSessionToolCall,
     getSessionToolActivity,
+    getPendingSessionCallsPage,
     listActivitySessionsPage,
     openActivitySession,
     touchActivitySession,

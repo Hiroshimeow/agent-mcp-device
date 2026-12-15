@@ -223,7 +223,10 @@ export const StartSearchArgsSchema = z.object({
 });
 
 export const SearchOnceArgsSchema = StartSearchArgsSchema.extend({
-  maxBytes: z.number().int().positive().optional().default(256 * 1024),
+  maxResults: z.number().int().min(1).max(5000).optional(),
+  maxBytes: z.number().int().min(1).max(1024 * 1024).optional().default(256 * 1024),
+  contextLines: z.number().int().min(0).max(50).optional().default(5),
+  timeout_ms: z.number().int().min(1).max(28000).optional(),
 });
 
 export const GetMoreSearchResultsArgsSchema = z.object({

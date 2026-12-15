@@ -1,4 +1,5 @@
 import type { Agent } from 'http';
+import { randomUUID } from 'crypto';
 import os from 'os';
 import type tls from 'tls';
 import WebSocket from 'ws';
@@ -81,6 +82,10 @@ interface GatewayConnectionContext {
     accountLogoutResolve?: (payload: any) => void;
     accountLogoutReject?: (error: Error) => void;
     updateInFlight?: string;
+    pendingHeartbeatId?: string;
+    lastHeartbeatAckAt?: number;
+    heartbeatAckSupported?: boolean;
+    heartbeatDeadline?: NodeJS.Timeout;
 }
 
 export interface GatewayChannelOptions {
@@ -95,6 +100,9 @@ export interface GatewayChannelOptions {
     appCaPem?: string;
     /** Maximum time to complete the WebSocket authentication handshake. */
     connectTimeoutMs?: number;
+    /** Experimental and disabled by default until isolated end-to-end acceptance. */
+    enableHeartbeatWatchdog?: boolean;
+    heartbeatAckTimeoutMs?: number;
     adapter: Pick<GatewayToolAdapter, 'call'>;
     /** Healthy current capabilities, including optional extensions. */
     capabilities?: () => string[];
@@ -162,6 +170,7 @@ export class GatewayDeviceChannel {
 
     private retireConnection(connection: GatewayConnectionContext): boolean {
         if (!this.isCurrentConnection(connection)) return false;
+        this.clearHeartbeatDeadline(connection);
         this.connectionGeneration += 1;
         this.connectionContext = undefined;
         this.socket = undefined;
@@ -468,6 +477,7 @@ export class GatewayDeviceChannel {
         resolveRetry?.();
 
         const connection = this.connectionContext;
+        if (connection) this.clearHeartbeatDeadline(connection);
         this.connectionGeneration += 1;
         this.connectionContext = undefined;
         const rejectReady = connection?.readyReject;
@@ -621,6 +631,7 @@ export class GatewayDeviceChannel {
 
             connection.authenticatedDeviceId = record.deviceId;
             connection.connectionEpoch = message.connection_epoch;
+            connection.heartbeatAckSupported = message.payload?.heartbeat_ack_supported === true;
             this.authenticatedDeviceId = record.deviceId;
             this.connectionEpoch = message.connection_epoch;
             this.options.pairingGrant = undefined;
@@ -636,6 +647,17 @@ export class GatewayDeviceChannel {
             connection.readyResolve?.();
             connection.readyResolve = undefined;
             connection.readyReject = undefined;
+            return;
+        }
+
+        if (message.type === 'heartbeat_ack') {
+            if (!this.isActiveConnection(connection) || connection.connectionEpoch === undefined ||
+                !connection.authenticatedDeviceId || message.device_id !== connection.authenticatedDeviceId ||
+                String(message.connection_epoch) !== String(connection.connectionEpoch) ||
+                !connection.pendingHeartbeatId || message.payload?.heartbeat_id !== connection.pendingHeartbeatId) return;
+            connection.pendingHeartbeatId = undefined;
+            connection.lastHeartbeatAckAt = Date.now();
+            this.clearHeartbeatDeadline(connection);
             return;
         }
 
@@ -889,22 +911,38 @@ export class GatewayDeviceChannel {
 
     private startHeartbeat(connection: GatewayConnectionContext): void {
         this.stopHeartbeat();
-        this.heartbeat = setInterval(() => {
-            if (!this.isActiveConnection(connection) ||
-                connection.socket.readyState !== WebSocket.OPEN ||
-                !connection.authenticatedDeviceId || connection.connectionEpoch === undefined) return;
-            this.updateCapabilities(connection);
-            if (!this.isActiveConnection(connection)) return;
-            this.send({
-                protocol_version: connection.protocolVersion,
-                type: 'heartbeat',
-                device_id: connection.authenticatedDeviceId,
-                connection_epoch: connection.connectionEpoch,
-                timestamp: Date.now(),
-                payload: this.runtimePayload()
-            }, connection);
-        }, HEARTBEAT_MS);
+        this.heartbeat = setInterval(() => this.sendHeartbeat(connection), HEARTBEAT_MS);
         this.heartbeat.unref?.();
+    }
+
+    private sendHeartbeat(connection: GatewayConnectionContext): void {
+        if (!this.isActiveConnection(connection) || connection.socket.readyState !== WebSocket.OPEN ||
+            !connection.authenticatedDeviceId || connection.connectionEpoch === undefined) return;
+        const watchAck = this.options.enableHeartbeatWatchdog === true && connection.heartbeatAckSupported === true;
+        if (watchAck && connection.pendingHeartbeatId) return;
+        this.updateCapabilities(connection);
+        if (!this.isActiveConnection(connection)) return;
+        const heartbeatId = randomUUID();
+        connection.pendingHeartbeatId = heartbeatId;
+        this.send({
+            protocol_version: connection.protocolVersion, type: 'heartbeat',
+            device_id: connection.authenticatedDeviceId, connection_epoch: connection.connectionEpoch,
+            timestamp: Date.now(), payload: { ...this.runtimePayload(), heartbeat_id: heartbeatId }
+        }, connection);
+        if (watchAck) {
+            const requested = Number(this.options.heartbeatAckTimeoutMs ?? 15000);
+            const timeoutMs = Number.isFinite(requested) ? Math.max(100, Math.min(60000, requested)) : 15000;
+            connection.heartbeatDeadline = setTimeout(() => {
+                connection.heartbeatDeadline = undefined;
+                if (this.isActiveConnection(connection) && connection.pendingHeartbeatId === heartbeatId) connection.socket.terminate();
+            }, timeoutMs);
+            connection.heartbeatDeadline.unref?.();
+        }
+    }
+
+    private clearHeartbeatDeadline(connection: GatewayConnectionContext): void {
+        if (connection.heartbeatDeadline) clearTimeout(connection.heartbeatDeadline);
+        connection.heartbeatDeadline = undefined;
     }
     private stopHeartbeat(): void {
         if (this.heartbeat) clearInterval(this.heartbeat);
